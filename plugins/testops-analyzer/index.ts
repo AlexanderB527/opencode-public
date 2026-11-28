@@ -90,7 +90,7 @@ async function briefCached(input) {
 
 async function planDispatch(input, fresh = false) {
   const params = briefParams(input)
-  const source = await launchSnapshot(params, fresh)
+  const source = await launchSnapshot(params, fresh || Boolean(input?.force))
   const snap = await buildBrief(params, source.cfg, source)
   if (!source.unchanged || !source.statistic || snap.filtered?.partial
       || !snap.integrity?.canDispatch || !snap.filtered?.complete
