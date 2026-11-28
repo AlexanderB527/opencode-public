@@ -197,7 +197,11 @@ export function rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }) 
 
   const numbers = [...new Set([...(nonPassedNumbers ?? []), ...(newFailedNumbers ?? [])].map(cleanNumber).filter(Boolean))]
   const tags = buildTags(numbers)
-  const check = verifyTags(tags, numbers.length)
+  // 🔴 Сверка ПО МНОЖЕСТВАМ, а не по длине. `verifyTags(tags, numbers.length)` не мог
+  // упасть по построению: ожидание считалось из того же массива, что и сам список.
+  // Реальный кейс (launch 1374034): 107 упавших номеров и 107 токенов, но один номер
+  // был заменён путём к .feature — количество сходилось, тест в перезапуск не попадал.
+  const check = verifyTags(tags, numbers)
   if (!check.ok) throw new Error(`@-список не прошёл проверку: ${check.problems.join("; ")}`)
 
   return {
@@ -210,6 +214,9 @@ export function rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }) 
     rerun: conf.rerun,
     extra: extraParams(conf),
     count: numbers.length,
+    // Сами номера — чтобы вызывающая сторона могла перепроверить @-список
+    // (verifyTags(tags, numbers)) и не собирать ожидание из строки.
+    numbers,
     tags,
   }
 }
@@ -289,7 +296,7 @@ export async function rerunAllTeams(teams) {
       }
     }
 
-    const check = verifyTags(t.tags, t.count)
+    const check = verifyTags(t.tags, Array.isArray(t.numbers) ? t.numbers : t.count)
     if (!check.ok) {
       return { team: t.team, job: conf.job, count: t.count, tags: t.tags, status: "error", error: `@-список не прошёл проверку: ${check.problems.join("; ")}` }
     }

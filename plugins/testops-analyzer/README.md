@@ -80,15 +80,15 @@ include = (Team ∈ команда И номер ∈ эталон) ИЛИ (те�
 | `src/cache.mjs` | TTL-кеш по параметрам запроса + отдача stale при обрыве VPN |
 | `src/rpc.ts` | RPC-контракт `testops-analyzer.data` (`options`/`brief`/`analyze`) |
 | `src/gui.tsx` | панель + команда `open` |
-| `gui-experimental.cjs` | **результат сборки**, его грузит десктоп |
-| `package.json` | манифест пакета: `exports` для server (`.`) и GUI (`./gui-experimental`). Нужен для установки из git/npm; локальная директория с ним тоже грузится с `features.gui:true` (проверено на OpenCode 2.3.0). |
+| `gui-experimental.cjs` | **результат сборки** (`npx vite build`), его грузит десктоп; в репозиторий не коммитится |
+| `package.json` | манифест пакета: `exports` для server (`.`) и `./package.json`. GUI-бандл собирается локально и в `exports` не объявлен. |
 
 ## Установка из git
 
 Плагин ставится прямо из этого репозитория — без локальной копии исходников:
 
 ```bash
-opencode plugin add "git+ssh://git@git.moscow.alfaintra.net/sfa-agents-it/agentic-flow-playbook.git#QA_SkillMate::path:plugins/testops-analyzer"
+opencode plugin add "git+ssh://git@example.invalid/group/repo.git#QA_SkillMate::path:plugins/testops-analyzer"
 opencode plugin list    # ожидается: opencode-testops-analyzer
 ```
 
@@ -133,14 +133,14 @@ opencode api get "/api/plugin/gui?id=testops-analyzer" # отдаёт JS-код 
 ```
 План рерана в Jenkins — 25.11.2026 10:20 (реран ещё не запускался)
 Запуск TestOps: AT RM TX-T9 Dev (Команды/Regress TX-T9 - #19)
-https://example.invalid
+https://example.invalid/launch/1367360
 Режим: RM · команда: все команды · тег: —
 
 Итого: к отправке 43 теста в 1 команду · без упавших 12
 
 1. TX-T9 — 43 теста · к отправке (ещё не запускалась)
    джоба: DEBUG/TX-T9
-   страница джобы: https://example.invalid
+   страница джобы: https://platform/ci/sfaonpega/job/DEBUG/job/TX-T9/
    @-список (43):
      @01.10.04 @01.10.06.02 @01.10.07.02 @01.15.01.02.02 @01.15.01.02.03 @01.15.01.02.04 …
 ```
@@ -155,14 +155,14 @@ https://example.invalid
 ```
 Отчёт о реране в Jenkins — 25.11.2026 10:32
 Запуск TestOps: ❗️❗️❗️ AT QG QA 268 ❗️❗️❗️
-https://example.invalid
+https://example.invalid/launch/1344527
 Режим: QG · команда: TX-T9 · тег: —
 
 Итого: джоб запущено 1 из 1 · отправлено 154 теста · без упавших 0
 
 1. TX-T9 — 154 теста · запущена
    джоба: DEBUG/TX-T9
-   билд: https://example.invalid
+   билд: https://platform/ci/sfaonpega/job/DEBUG/job/TX-T9/42/
    @-список (154):
      @01.10.04 @01.10.06.02 @01.10.07.02 @01.15.01.02.02 @01.15.01.02.03 @01.15.01.02.04 …
 ```
@@ -183,6 +183,28 @@ https://example.invalid
 - пустой @-список → джоба **не** запускается (иначе дефолтный `tags` прогонит полный набор);
 - `env` не меняется без явного указания (только `qa`);
 - `parallel=15` / `rerun=1` передаются явно.
+
+## Целостность снимка и @-списка (гейты)
+
+Снимок отдаёт блок `integrity`, а диспетчер проверяет список ещё раз перед запуском.
+
+| Гейт | Что проверяет | Функция |
+|---|---|---|
+| `scan` | арифметика скана: прочитано == `totalElements`, Σ статусов строк == прочитанных, Σ по номерам == номеров | `verifyScanCounts` (core.mjs) |
+| `statistic` | сверка наших чисел с независимым агрегатом сервера `/api/rs/launch/{id}/statistic` (только при полном покрытии запуска) | `verifyAgainstStatistic` (core.mjs) |
+| `tags` | @-список против набора номеров **по множествам**, а не по длине: `missing` / `extra` поимённо | `verifyTags` (tags.mjs) |
+
+`canDispatch = false`, если не сошёлся любой из гейтов или сработал гейт эталона.
+
+🔴 Почему по длине нельзя: реальный кейс launch 1374034 — 107 упавших номеров и 107
+токенов, но один номер был заменён путём к `.feature` (`@…/39.02.15.14.feature`).
+По количеству сходилось, тест в перезапуск не попадал. Проверка по множествам
+возвращает `missing: ['39.02.15.14']`. Прежний вызов `verifyTags(tags, numbers.length)`
+не мог упасть по построению — ожидание бралось из того же массива.
+
+Путь, попавший в `tags`, ловится ещё и структурно (`номер не по формату`) — Jenkins
+такой тег не сматчит ни с одним тестом. Обрезка списка для промпта/чата помечается
+явно («копировать отсюда НЕЛЬЗЯ»): полный @-список берётся только из панели.
 
 ## Пересборка GUI и проверка данных
 

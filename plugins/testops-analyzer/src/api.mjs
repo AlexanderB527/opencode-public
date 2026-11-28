@@ -137,7 +137,7 @@ export async function apiGet(path, { cfg = testopsConfig(), retries = 1 } = {}) 
   throw new Error(`TestOps GET ${path}: ${lastError}`)
 }
 
-// Ссылка вида https://example.invalid launchId=1356126 или просто число.
+// Ссылка вида https://testops.../launch/1356126, launchId=1356126 или просто число.
 export function parseLaunchId(input) {
   const s = String(input ?? "").trim()
   if (!s) throw new Error("пустая ссылка на запуск")

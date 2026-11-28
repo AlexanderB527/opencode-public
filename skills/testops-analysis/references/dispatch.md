@@ -120,7 +120,7 @@ py -X utf8 <QA_HOME>\scripts\dispatch_team_reruns.py --launch-id {id}
 ```powershell
 py -X utf8 <QA_HOME>\scripts\render_markdown.py `
    --dispatch "$env:USERPROFILE\.qa-artifacts\launches\{id}\dispatch.json" `
-   --launch-url "https://example.invalid" `
+   --launch-url "https://example.invalid/launch/{id}" `
    --out "<QA_HOME>\temp\page-ai-run.md"
 ```
 

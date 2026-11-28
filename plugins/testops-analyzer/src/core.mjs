@@ -23,6 +23,17 @@ export const RERUN_PASS = new Set(["passed", "skipped", "pass", "skip"]);
 export const KNOWN_STATUSES = new Set(["passed", "failed", "broken", "skipped"]);
 
 // _aggregate_status: "passed", если ВСЕ строки passed; иначе первый не-pass.
+//
+// 🔴 Незавершённая строка (status = null / "") — это НЕ passed. Запуск с
+// autoclose=false может содержать такие строки, и тест по ним не проходил.
+//
+// Дальше по конвейеру такой номер (агрегат = "") ведёт себя так: в @-список
+// раздачи он НЕ попадает (filterResults отбрасывает всё, что не NON_PASS), но
+// учитывается в otherAggregate и в unknownStatusRows, и снимок выдаёт по нему
+// предупреждение — «проверь вручную». Реальный кейс 1374034: 10.31.03.04.01
+// (2 строки без статуса + 1 passed) остался вне списка осознанно: перезапускать
+// незавершённое вслепую дороже, чем посмотреть глазами. Не «оптимизировать» в
+// одну из сторон без решения владельца.
 export function aggregateStatus(statuses) {
   const list = Array.isArray(statuses) ? statuses : [];
   if (!list.length) return "passed";
@@ -76,6 +87,18 @@ export function compareNumbers(a, b) {
 
 // ── фильтрация результатов ───────────────────────────────────────────────────
 
+// Причина, по которой упавший тест не прошёл фильтр: чтобы он не исчезал молча,
+// а был виден в секции «упали вне фильтра» с понятным объяснением.
+export function excludeReason({ hasTeam, hasTag, teamResolved, teamCanon, teamOk, etalonExists, etalonOk, tagOk }) {
+  // Тег-режим: тест не по тегу (и/или не по команде с эталоном).
+  if (hasTag && !hasTeam) return tagOk ? "filtered" : "tag-mismatch";
+  // Команда выбрана: разбираем, почему строка не «своя».
+  if (hasTeam && !teamResolved) return "no-team";
+  if (hasTeam && teamResolved !== teamCanon) return "other-team";
+  if (teamOk && etalonExists && !etalonOk) return "not-in-etalon"; // уже учтён в newFailed → уйдёт в реран
+  return "filtered";
+}
+
 // Повторяет тело scan_launch (цикл по content) + build_expected_set (агрегат).
 //
 // Вход:
@@ -117,9 +140,27 @@ export function filterResults({
   // Откуда взялась команда строки: поле Team / номер в эталоне / название запуска.
   const teamSource = { field: 0, etalon: 0, launch: 0, none: 0 };
 
+  // 🔴 Глобальный (ДО фильтра) учёт строк — для инвариантов полноты I1/I3.
+  // Раньше rowCounts считался только по прошедшим фильтр, из-за чего проверка
+  // «строки скана» на любом фильтре команды/тега давала ложное расхождение.
+  const allRowCounts = { passed: 0, failed: 0, broken: 0, skipped: 0 };
+  let knownRows = 0;                 // строк с известным статусом (failed/broken/skipped/passed)
+  const nonPassedExcluded = [];      // упавшие, НЕ прошедшие фильтр — видны, не потеряны
+  const noNumberNonPass = [];        // упавшие без распознанного номера — в ручной разбор
+  let nonPassIncludedRows = 0;       // упавших строк прошло фильтр
+  let nonPassExcludedRows = 0;       // упавших строк отсечено фильтром
+  let noNumberNonPassRows = 0;       // упавших строк без номера
+
   for (const row of rows) {
     const status = String(row?.status ?? "").toLowerCase();
-    if (!KNOWN_STATUSES.has(status)) unknownStatusRows += 1;
+    const known = KNOWN_STATUSES.has(status);
+    if (known) {
+      knownRows += 1;
+      allRowCounts[status] += 1;
+    } else {
+      unknownStatusRows += 1;
+    }
+    const isNonPass = NON_PASS.has(status);
 
     const number = testNumber(row?.name);
     const testCaseId = row?.testCaseId ?? null;
@@ -148,6 +189,15 @@ export function filterResults({
       else teamRowsWithoutNumber += 1;
     }
 
+    // 🔴 Упавший без номера — в отдельную корзину сразу, а не в общий бакет "".
+    // Иначе такой non-pass не попадает ни в @-список (нужен номер), ни в счётчики,
+    // и теряется молча. Теперь он виден как «проверить вручную».
+    if (!number && isNonPass) {
+      noNumberNonPassRows += 1;
+      noNumberNonPass.push({ name: String(row?.name ?? ""), status, team: teamResolved || null });
+      continue;
+    }
+
     // G1 скилла: тест своей команды, которого нет в эталоне — кандидат в эталон.
     if (number && teamOk && etalonExists && !etalonNumbers.has(number)) {
       const known = newNumbers.get(number);
@@ -161,9 +211,23 @@ export function filterResults({
 
     // Без команды и без тега — весь запуск (режим «что вообще в launch»).
     const include = !hasTeam && !hasTag ? true : (hasTag ? (byTeam || tagOk) : byTeam);
-    if (!include) continue;
+    if (!include) {
+      // 🔴 Упавший, не прошедший фильтр, — фиксируем с причиной (не теряем молча).
+      if (isNonPass && number) {
+        nonPassExcludedRows += 1;
+        nonPassedExcluded.push({
+          number,
+          name: String(row?.name ?? ""),
+          status,
+          team: teamResolved || null,
+          reason: excludeReason({ hasTeam, hasTag, teamResolved, teamCanon, teamOk, etalonExists, etalonOk, tagOk }),
+        });
+      }
+      continue;
+    }
 
     included += 1;
+    if (isNonPass) nonPassIncludedRows += 1;
     const origin = !hasTeam && !hasTag ? "all" : byTeam && tagOk ? "both" : tagOk ? "tag" : "team";
     if (origin === "tag") includedByTag += 1;
     if (byTeam) matchedByTeam += 1;
@@ -253,6 +317,14 @@ export function filterResults({
     teamRowsWithoutNumber,
     unknownStatusRows,
     otherAggregate,
+    // 🔴 Новые корзины полноты: упавшие не исчезают (I3).
+    allRowCounts,
+    knownRows,
+    nonPassedExcluded,
+    noNumberNonPass,
+    nonPassIncludedRows,
+    nonPassExcludedRows,
+    noNumberNonPassRows,
     included,
     includedByTag,
     matchedByTeam,
@@ -302,6 +374,107 @@ export function etalonCoverage(etalonNumbers, launchTeamNumbers) {
 // есть, пересечение нулевое. Неполный охват (overlap > 0) — НЕ гейт.
 export function etalonMismatch({ etalonExists, launchTeamCount, overlapLaunch }) {
   return Boolean(etalonExists) && Number(launchTeamCount) > 0 && Number(overlapLaunch) === 0;
+}
+
+// ── инварианты счёта скана ───────────────────────────────────────────────────
+// Арифметика снимка обязана сходиться ДО того, как из него построен @-список:
+//   • строки: прочитано == totalElements сервера (иначе хвост прогона потерян);
+//   • по строкам: Σ(known-статусы) + неизвестные == прочитанные строки;
+//   • по номерам: all-pass + failed + broken + skipped + прочие агрегаты == номера.
+// Реальный кейс, ради которого это появилось: скан «сошёлся», но список номеров
+// был на 1 короче упавших — по количеству токенов это не ловилось (см. verifyTags).
+// Возвращает { ok, problems } — вызывающая сторона решает, блокировать ли раздачу.
+export function verifyScanCounts({
+  rowsScanned = null,
+  totalElements = null,
+  rowCounts = {},
+  unknownStatusRows = 0,
+  numberCounts = {},
+  numbersTotal = 0,
+  otherAggregate = 0,
+} = {}) {
+  const problems = []
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+
+  if (rowsScanned !== null && totalElements !== null && num(rowsScanned) !== num(totalElements)) {
+    problems.push(`прочитано ${rowsScanned} строк из ${totalElements} — хвост прогона не прочитан`)
+  }
+
+  const rowsSum = Object.values(rowCounts).reduce((s, v) => s + num(v), 0) + num(unknownStatusRows)
+  if (rowsScanned !== null && rowsSum !== num(rowsScanned)) {
+    problems.push(`Σ статусов строк ${rowsSum} ≠ прочитанных строк ${rowsScanned}`)
+  }
+
+  const numSum = Object.values(numberCounts).reduce((s, v) => s + num(v), 0) + num(otherAggregate)
+  if (numSum !== num(numbersTotal)) {
+    problems.push(`Σ статусов по номерам ${numSum} ≠ номеров в снимке ${numbersTotal}`)
+  }
+
+  return { ok: problems.length === 0, problems, rowsSum, numSum }
+}
+
+// ── инвариант полноты упавших (I3) ───────────────────────────────────────────
+//
+// Ни один упавший результат не должен «исчезнуть». Каждая non-pass строка
+// обязана попасть ровно в одну корзину:
+//   • nonPassIncluded  — прошла фильтр (в номерах/не-PASS);
+//   • nonPassExcluded  — отсечена фильтром, но видна с причиной;
+//   • noNumberNonPass  — упала без распознанного номера (ручной разбор).
+// Σ всех упавших строк (failed+broken+skipped) обязана совпасть со суммой корзин.
+// Реальный риск: при фильтре команды упавший без Team/вне эталона молча выпадал —
+// этот гейт делает такую потерю видимой и блокирует раздачу.
+export function verifyExhaustive({
+  allRowCounts = {},
+  nonPassIncludedRows = 0,
+  nonPassExcludedRows = 0,
+  noNumberNonPassRows = 0,
+} = {}) {
+  const problems = []
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  const totalNonPass = num(allRowCounts.failed) + num(allRowCounts.broken) + num(allRowCounts.skipped)
+  const accounted = num(nonPassIncludedRows) + num(nonPassExcludedRows) + num(noNumberNonPassRows)
+  if (totalNonPass !== accounted) {
+    problems.push(
+      `упавших строк ${totalNonPass}, разложено ${accounted} `
+        + `(вкл ${num(nonPassIncludedRows)} + вне фильтра ${num(nonPassExcludedRows)} `
+        + `+ без номера ${num(noNumberNonPassRows)})`,
+    )
+  }
+  return { ok: problems.length === 0, problems, totalNonPass, accounted }
+}
+
+// ── сверка с независимым источником: статистика сервера ──────────────────────
+//
+// /api/rs/launch/{id}/statistic — агрегат TestOps по СТРОКАМ, посчитанный не нами.
+// Это единственная проверка, которая не тавтологична: compare «наш скан против
+// серверного счёта». Применима, только когда фильтр покрывает запуск целиком
+// (иначе наши числа — подмножество по команде/тегу); covered считает вызывающий.
+export function verifyAgainstStatistic({
+  statistic = null,
+  rowCounts = {},
+  unknownStatusRows = 0,
+  covered = false,
+} = {}) {
+  if (!statistic || !covered) return { ok: true, checked: false, problems: [] }
+
+  const problems = []
+  const NUM = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  const pairs = [
+    ["passed", NUM(rowCounts.passed), NUM(statistic.passed)],
+    ["failed", NUM(rowCounts.failed), NUM(statistic.failed)],
+    ["broken", NUM(rowCounts.broken), NUM(statistic.broken)],
+    ["skipped", NUM(rowCounts.skipped), NUM(statistic.skipped)],
+    // «прочее» у сервера — это и есть наши строки с неизвестным статусом.
+    ["прочее", NUM(unknownStatusRows), NUM(statistic.other)],
+  ]
+  for (const [name, ours, theirs] of pairs) {
+    if (ours !== theirs) problems.push(`${name}: у нас ${ours}, у сервера ${theirs}`)
+  }
+  const oursTotal = Object.values(rowCounts).reduce((s, v) => s + NUM(v), 0) + NUM(unknownStatusRows)
+  if (statistic.total !== undefined && oursTotal !== NUM(statistic.total)) {
+    problems.push(`всего строк: у нас ${oursTotal}, у сервера ${NUM(statistic.total)}`)
+  }
+  return { ok: problems.length === 0, checked: true, problems }
 }
 
 // ── тип прогона ──────────────────────────────────────────────────────────────

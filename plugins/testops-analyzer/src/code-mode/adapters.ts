@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { apiGet, testopsConfig } from "../api.mjs"
 import { buildBrief } from "../brief.mjs"
@@ -30,14 +30,43 @@ export type ToolRegistry = {
 
 const bridge = fileURLToPath(new URL("./triage_bridge.py", import.meta.url))
 
+// Заглушка Microsoft Store отвечает exit 0 и текстом «Python was not found», поэтому
+// интерпретатор опознаётся по stdout, а не по коду возврата. Иначе ветка rerun молча
+// упирается в заглушку и Code Mode не работает на машинах без Python в PATH.
+let pythonCache: { command: string; args: string[] } | undefined
+
+function probePython(cmd: string, args: string[]): boolean {
+  try {
+    const out = spawnSync(cmd, [...args, "-c", "import sys;print('PY' + str(sys.version_info[0]))"], {
+      shell: false, windowsHide: true, timeout: 10_000, encoding: "utf8",
+    })
+    return out.status === 0 && out.stdout.includes("PY3")
+  } catch {
+    return false
+  }
+}
+
+function resolvePython(): { command: string; args: string[] } {
+  if (pythonCache) return pythonCache
+  const overridden = process.env.TESTOPS_CODE_MODE_PYTHON
+  if (overridden) return (pythonCache = { command: overridden, args: [] })
+  const candidates: [string, string[]][] = process.platform === "win32"
+    ? [["py", ["-3"]], ["python3", []], ["python", []]]
+    : [["python3", []], ["python", []]]
+  for (const [command, args] of candidates) {
+    if (probePython(command, args)) return (pythonCache = { command, args })
+  }
+  throw failure("UNAVAILABLE")
+}
+
 function triage(launchId: number, signal: AbortSignal): Promise<{ result: Triage; requests: number }> {
-  const python = process.env.TESTOPS_CODE_MODE_PYTHON || (process.platform === "win32" ? "python.exe" : "python3")
+  const python = resolvePython()
   const env = Object.fromEntries([
     "PATH", "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "QA_ARTIFACTS_ROOT", "TESTOPS_TOKEN",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "NO_PROXY", "TESTOPS_CODE_MODE_TRIAGE_HOME",
   ].map(key => [key, process.env[key]]).filter(([, value]) => value !== undefined))
   return new Promise((resolve, reject) => {
-    const child = spawn(python, ["-I", "-B", bridge, String(launchId)], {
+    const child = spawn(python.command, [...python.args, "-I", "-B", bridge, String(launchId)], {
       shell: false, windowsHide: true, signal, env, stdio: ["ignore", "pipe", "ignore"],
     })
     const chunks: Buffer[] = []

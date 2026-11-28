@@ -7,6 +7,7 @@ import { Command, Panel, Plugin } from "@opencode/plugin/gui"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { TestopsAnalyzerRpc } from "./rpc.ts"
 import { buildRerunReport, buildRerunPlanReport, testsTextListByTeam, RERUN_STATUS_LABELS } from "./report.mjs"
+import { panelRerunRows } from "./gui-helpers.mjs"
 
 const PANEL_ID = "testops-analyzer"
 const TAB_ID = "main"
@@ -292,9 +293,17 @@ function AnalyzerPanel(props) {
   const filters = () => snap()?.filters ?? {}
   const runKindInfo = () => snap()?.runKind ?? {}
 
+  // Агрегированный статус — в gui-helpers (модуль, покрытый node --test).
+  // 🔴 Строки, которые реально уйдут в реран: упавшие по эталону + упавшие вне эталона.
+  // Раньше панель строилась только на nonPassed, поэтому newFailed (правило 15b скилла:
+  // упавший тест команды вне эталона обязан попасть в перезапуск) не показывались
+  // и не копировались. Итог — рассинхрон: @-список в панели короче списка, который
+  // реально уходит в Jenkins. Проверено на launch 1378507 (97 в панели против 100 в сборке).
+  const rerunRowsMemo = createMemo(() => panelRerunRows(snap()))
+
   // Упавшие, сгруппированные по командам (для смешанных запусков без фильтра команды).
   const groupedNonPassed = createMemo(() => {
-    const list = snap()?.nonPassed ?? []
+    const list = rerunRowsMemo()
     const groups = new Map()
     for (const r of list) {
       const t = r.team || "без команды"
@@ -337,8 +346,10 @@ function AnalyzerPanel(props) {
   }
 
   // Текст текущего вида списка: читаемый «список автотестов» или @-список.
+  // Источник — rerunRows (эталонные упавшие + упавшие вне эталона), ровно то,
+  // что уходит в Jenkins: @-список в панели обязан совпадать с параметром tags.
   const listText = () => {
-    const rows = snap()?.nonPassed ?? []
+    const rows = rerunRowsMemo()
     if (listView() === "list") return testsTextListByTeam(rows)
     return rows
       .filter((r) => r.rerun !== false)
@@ -515,7 +526,7 @@ function AnalyzerPanel(props) {
           type="button"
           onClick={() => void analyze()}
           disabled={starting()}
-          title="Открыть новую сессию с готовым промптом: для рерана — скилл testops-rerun-triage (код TRIAGE::RERUN), для основного прогона — testops-analysis"
+          title="Открыть новую сессию с готовым промптом: скилл testops-analysis — для рерана режим classify (код TRIAGE::RERUN), для основного прогона режим разбора запуска"
           style={{ flex: "1", padding: "5px 8px", border: "1px solid #4a9eff", "border-radius": "6px", background: "rgba(74,158,255,.14)", color: "inherit", cursor: starting() ? "default" : "pointer", "font-size": "12px" }}
         >
           {starting() ? "запускаю…" : "разобрать"}
@@ -607,6 +618,11 @@ function AnalyzerPanel(props) {
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "margin-bottom": "4px" }}>
             <span style={{ "font-size": "12px", opacity: 0.75 }}>
               {`не прошли (${(snap().nonPassed ?? []).length})`}
+              <Show when={(snap().newFailed ?? []).length > 0}>
+                <span title="Тесты команды, которых нет в эталоне: входят в @-список и в реран (правило 15b)">
+                  {` + вне эталона (${snap().newFailed.length}) = ${rerunRowsMemo().length} в реран`}
+                </span>
+              </Show>
             </span>
             <div style={{ display: "flex", gap: "4px", "align-items": "center" }}>
               <Chip id="list" label="список" active={listView() === "list"} onPick={setListView} title="Текстом: номер · статус · название" />
@@ -641,6 +657,9 @@ function AnalyzerPanel(props) {
                         <div style={{ "font-size": "12px", "line-height": "1.5", "word-break": "break-word" }}>
                           <span style={{ opacity: 0.7 }}>{r.number ? `@${r.number}` : "—"}</span>
                           <span style={{ opacity: 0.5 }}>{` · ${r.status} · `}</span>
+                          <Show when={r.inEtalon === false}>
+                            <span style={{ color: "#d29922" }} title="Нет в эталоне: в @-список входит, кандидат в эталон">{"[вне эталона] "}</span>
+                          </Show>
                           <Show when={r.url} fallback={<span>{r.name || "(без названия)"}</span>}>
                             <Link ctx={ctx} url={r.url} label={r.name || "(без названия)"} />
                           </Show>
@@ -662,6 +681,9 @@ function AnalyzerPanel(props) {
                         {(r) => (
                           <span style={{ "margin-right": "4px" }} title={r.number ? r.number : r.name}>
                             {r.number ? `@${r.number}` : clipText(r.name, 70)}
+                            <Show when={r.inEtalon === false}>
+                              <span style={{ color: "#d29922" }} title="Нет в эталоне: в @-список входит, кандидат в эталон">{"*"}</span>
+                            </Show>
                             {" "}
                           </span>
                         )}
@@ -674,6 +696,52 @@ function AnalyzerPanel(props) {
           </Show>
           <Show when={groupedNonPassed().length === 0}>
             <div style={{ "font-size": "12px", opacity: 0.6 }}>не прошедших тестов нет</div>
+          </Show>
+
+          {/* 🔴 Упали, но не прошли фильтр команды/тега — видны отдельно, не для рерана. */}
+          <Show when={(snap().nonPassedExcluded ?? []).length > 0}>
+            <div style={{ "margin-top": "10px", "border-top": "1px dashed rgba(128,128,128,.3)", "padding-top": "8px" }}>
+              <div style={{ "font-size": "12px", color: "#d29922", "margin-bottom": "4px" }}>
+                {`⚠️ упали, но вне фильтра (${snap().nonPassedExcluded.length}) — в @-список не входят`}
+              </div>
+              <div style={{ "font-size": "11px", opacity: 0.6, "margin-bottom": "4px" }}>
+                {Object.entries(filtered().excludedByReason ?? {}).map(([k, v]) => `${k}: ${v}`).join(" · ")}
+              </div>
+              <div style={{ "font-size": "12px", "line-height": "1.5", "word-break": "break-word" }}>
+                <For each={(snap().nonPassedExcluded ?? []).slice(0, 50)}>
+                  {(r) => (
+                    <div>
+                      <span style={{ opacity: 0.7 }}>{r.number ? `@${r.number}` : "—"}</span>
+                      <span style={{ opacity: 0.5 }}>{` · ${r.status} · `}</span>
+                      <span style={{ opacity: 0.6 }}>{`[${r.reason}] `}</span>
+                      <span>{clipText(r.name, 80)}</span>
+                    </div>
+                  )}
+                </For>
+                <Show when={(snap().nonPassedExcluded ?? []).length > 50}>
+                  <div style={{ opacity: 0.5 }}>{`… и ещё ${snap().nonPassedExcluded.length - 50}`}</div>
+                </Show>
+              </div>
+            </div>
+          </Show>
+
+          {/* 🔴 Упали без распознанного номера — ручной разбор. */}
+          <Show when={(snap().noNumberNonPass ?? []).length > 0}>
+            <div style={{ "margin-top": "10px", "border-top": "1px dashed rgba(128,128,128,.3)", "padding-top": "8px" }}>
+              <div style={{ "font-size": "12px", color: "#d29922", "margin-bottom": "4px" }}>
+                {`⚠️ упали без номера (${snap().noNumberNonPass.length}) — проверить вручную`}
+              </div>
+              <div style={{ "font-size": "12px", "line-height": "1.5", "word-break": "break-word" }}>
+                <For each={(snap().noNumberNonPass ?? []).slice(0, 30)}>
+                  {(r) => (
+                    <div>
+                      <span style={{ opacity: 0.5 }}>{`${r.status} · `}</span>
+                      <span>{clipText(r.name, 90)}</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </div>
           </Show>
         </div>
 
