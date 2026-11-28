@@ -10,19 +10,17 @@
 import { apiGet, launchUrl, parseLaunchId, testcaseUrl, testopsConfig } from "./api.mjs"
 import { readEtalon, testNumber } from "./etalon.mjs"
 import { buildTags, verifyTags } from "./tags.mjs"
-import { MODES, loadTeamJobs, normalizeTeam, resolveTeam, teamOptions } from "./teams.mjs"
-import { detectRunKind, etalonCoverage, etalonMismatch, filterResults, NON_PASS_STATUSES, compareNumbers, verifyScanCounts, verifyAgainstStatistic, verifyExhaustive } from "./core.mjs"
+import { CANON_TEAMS, jobForTeam, MODES, loadTeamJobs, normalizeTeam, resolveTeam, teamOptions } from "./teams.mjs"
+import { detectRunKind, etalonCoverage, etalonMismatch, filterResults, compareNumbers, verifyScanCounts, verifyAgainstStatistic, verifyExhaustive } from "./core.mjs"
 // Ссылка на страницу Jenkins-джобы команды: нужна в отчёте, который строится
 // сразу после «проверить» (реран ещё не запущен, а ссылки на джобы уже есть).
 import { jobPageUrl } from "./dispatch.mjs"
 
-const NON_PASS = new Set(NON_PASS_STATUSES)
 const PAGE_SIZE = 100
 const MAX_PAGES = 10_000
 // Сколько тест-кейсов максимум «обогащаем» командой за один вызов панели.
 // Каждый тест-кейс — отдельный GET /api/testcase/{id}/cfv, поэтому панель
 // ограничивает объём, а полный проход делает скилл в сессии.
-const TEAM_LOOKUP_LIMIT = 2000
 const TEAM_LOOKUP_CONCURRENCY = 8
 const TEAM_CACHE_MAX = 20_000
 const MESSAGE_LIMIT = 50
@@ -104,6 +102,7 @@ async function getStatistic(cfg, id) {
 async function loadResults(cfg, id) {
   const seen = new Map() // result_id -> row (дедуп: offset-пагинация может дать дубль)
   const totalsSeen = new Set()
+  let invalidRows = 0
   let firstTotal = null
   let totalPages = null
   let lastSeen = null
@@ -113,9 +112,10 @@ async function loadResults(cfg, id) {
   for (let page = 0; page <= MAX_PAGES; page++) {
     const data = await apiGet(`/api/v2/launch/${id}/test-result/flat?page=${page}&size=${PAGE_SIZE}`, { cfg })
     const content = Array.isArray(data?.content) ? data.content : []
+    if (!Array.isArray(data?.content)) invalidRows++
     pages += 1
 
-    const t = Number(data?.totalElements)
+    const t = data?.totalElements == null ? NaN : Number(data.totalElements)
     if (Number.isFinite(t)) totalsSeen.add(t)
     if (page === 0) {
       firstTotal = Number.isFinite(t) ? t : null
@@ -126,11 +126,9 @@ async function loadResults(cfg, id) {
 
     if (!content.length) break
     for (const row of content) {
-      // 🔴 Дедуп по result_id: при мутации запуска (offset-сдвиг страниц) одна
-      // строка может прийти дважды, а другая — пропасть. Уникальные id дают
-      // честный размер, который сверяется с totalElements и statistic.
-      const key = row?.id ?? `${row?.name}|${row?.status}|${row?.testCaseId}|${row?.startTime ?? ""}`
-      if (seen.has(key)) dupes += 1
+      const key = String(row?.id ?? "")
+      if (!/^\d+$/.test(key)) { invalidRows++; continue }
+      if (seen.has(key)) dupes++
       else seen.set(key, row)
     }
     if (lastSeen === true) break
@@ -141,8 +139,8 @@ async function loadResults(cfg, id) {
   const total = firstTotal ?? rows.length
   const totalsStable = totalsSeen.size <= 1
   // API без last/totalPages: единственный сигнал — счётчик. Помечаем как ненадёжный.
-  const terminated = lastSeen === true || (lastSeen === null && totalPages === null && rows.length >= total)
-  const complete = terminated && rows.length === total && totalsStable
+  const terminated = lastSeen === true || (lastSeen === null && totalPages !== null && pages >= totalPages)
+  const complete = terminated && firstTotal !== null && rows.length === total && totalsStable && dupes === 0 && invalidRows === 0
 
   return {
     rows,
@@ -161,10 +159,11 @@ async function loadResults(cfg, id) {
 // но с той же независимой проверкой: `last`/`totalPages` вместо доверия total.
 async function loadTaggedIds(cfg, projectId, tag) {
   const clean = String(tag ?? "").trim()
-  if (!clean || !projectId) return { ids: new Set(), total: 0, complete: true, error: null }
+  if (!clean || !projectId) return { ids: new Set(), total: 0, complete: !clean, error: null }
 
   const ids = new Set()
-  let total = 0
+  let total = null
+  let stable = true
   let complete = false
   try {
     for (let page = 0; page <= MAX_PAGES; page++) {
@@ -173,18 +172,24 @@ async function loadTaggedIds(cfg, projectId, tag) {
         `/api/testcase/__search?projectId=${projectId}&rql=${rql}&page=${page}&size=${PAGE_SIZE}`,
         { cfg },
       )
-      const cases = data?.testCases ?? data?.content ?? []
-      if (page === 0) total = Number(data?.total ?? data?.totalElements ?? cases.length) || cases.length
-      for (const tc of cases) if (tc?.id !== undefined) ids.add(tc.id)
+      const cases = data?.testCases ?? data?.content
+      if (!Array.isArray(cases)) break
+      const count = data?.total ?? data?.totalElements
+      if (page === 0 && count != null) total = Number(count)
+      if (count != null && Number(count) !== total) stable = false
+      for (const tc of cases) {
+        if (tc?.id == null || ids.has(tc.id)) stable = false
+        else ids.add(tc.id)
+      }
 
       const totalPages = Number(data?.totalPages)
       const last = typeof data?.last === "boolean" ? data.last : null
       if (!cases.length) { complete = true; break }
       if (last === true) { complete = true; break }
       if (Number.isFinite(totalPages) && page + 1 >= totalPages) { complete = true; break }
-      if (last === null && !Number.isFinite(totalPages) && ids.size >= total) { complete = true; break }
+      if (last === null && !Number.isFinite(totalPages) && total !== null && ids.size >= total) { complete = true; break }
     }
-    return { ids, total: total || ids.size, complete, error: null }
+    return { ids, total: total ?? ids.size, complete: complete && stable && total !== null && ids.size === total, error: null }
   } catch (e) {
     // Тег не должен ронять снимок: отдаём предупреждение, фильтр просто не применяется.
     return { ids: new Set(), total: 0, complete: false, error: String(e?.message ?? e).slice(0, 200) }
@@ -193,12 +198,14 @@ async function loadTaggedIds(cfg, projectId, tag) {
 
 // Команда тест-кейса: custom field "Team" (/api/testcase/{id}/cfv).
 async function fetchTeamOfTestcase(cfg, projectId, testCaseId) {
-  const key = `${projectId}:${testCaseId}`
-  if (teamCache.has(key)) return teamCache.get(key)
+  const key = `${cfg.url}:${projectId}:${testCaseId}`
+  const cached = teamCache.get(key)
+  if (cached && cached.expires > Date.now() && !cfg.freshMetadata) return cached.value
   let team = ""
   try {
     const data = await apiGet(`/api/testcase/${testCaseId}/cfv?projectId=${projectId}`, { cfg })
-    for (const item of data ?? []) {
+    if (!Array.isArray(data)) return null
+    for (const item of data) {
       const name = String(item?.customField?.name ?? "")
       if (name !== "Team") continue
       const direct = String(item?.name ?? "")
@@ -208,9 +215,9 @@ async function fetchTeamOfTestcase(cfg, projectId, testCaseId) {
       break
     }
   } catch {
-    return "" // команда не должна ронять снимок; не кешируем ошибку
+    return null // ошибка запроса не равна отсутствию Team
   }
-  cacheTeam(key, team)
+  cacheTeam(key, { value: team, expires: Date.now() + 120_000 })
   return team
 }
 
@@ -248,39 +255,36 @@ function canonOf(rawTeam, registry) {
   return resolveTeam(norm, registry) ?? norm
 }
 
-// Map(testCaseId -> канон). Возвращает также число тест-кейсов, не попавших
-// в лимит панели (для честного предупреждения о частичности).
-//
-// 🔴 precision: упавшие тест-кейсы (priorityIds) резолвятся ВСЕГДА, даже сверх
-// лимита — иначе при большом прогоне их команда не определится и они выпадут из
-// @-списка. Лимит ограничивает только «прошедшие» кейсы: они в реран не идут,
-// и знание их команды нужно лишь для статистики.
-async function resolveTeamByCase(cfg, projectId, ids, registry, priorityIds = []) {
-  const out = new Map()
-  if (!projectId || !ids.length) return { map: out, skipped: 0, requested: 0 }
-  const idSet = new Set(ids)
-  const prio = [...new Set(priorityIds)].filter((id) => idSet.has(id))
-  const prioSet = new Set(prio)
-  const rest = ids.filter((id) => !prioSet.has(id))
-  // Упавшие — без лимита; остальные — до лимита. Итог ≥ lim всегда покрывает priority.
-  const restBudget = Math.max(0, TEAM_LOOKUP_LIMIT - prio.length)
-  const toResolve = [...prio, ...rest.slice(0, restBudget)]
-  const resolved = await mapPool(toResolve, TEAM_LOOKUP_CONCURRENCY, (id) =>
+async function resolveTeamByCase(cfg, projectId, ids, registry) {
+  const map = new Map()
+  if (!projectId) return { map, skipped: ids.length }
+  const resolved = await mapPool(ids, TEAM_LOOKUP_CONCURRENCY, id =>
     fetchTeamOfTestcase(cfg, projectId, id))
-  toResolve.forEach((id, i) => out.set(id, canonOf(resolved[i], registry)))
-  return { map: out, skipped: ids.length - toResolve.length, requested: ids.length, prioritized: prio.length }
+  let skipped = 0
+  ids.forEach((id, i) => {
+    if (resolved[i] === null) skipped++
+    else map.set(id, canonOf(resolved[i], registry))
+  })
+  return { map, skipped }
 }
 
 // Номер -> команда по эталонам. Только ОДНОЗНАЧНЫЕ номера: если номер есть
 // в эталонах двух команд, приписать его одной из них нельзя — оставляем пусто.
-function buildTeamByEtalonNumber(modeUp) {
+function etalonsForMode(source, mode) {
+  source.etalons ??= new Map()
+  if (!source.etalons.has(mode)) {
+    source.etalons.set(mode, new Map(teamOptions(source.registry).map(team => [team.id, readEtalon(team.id, mode)])))
+  }
+  return source.etalons.get(mode)
+}
+
+function buildTeamByEtalonNumber(etalons) {
   const owners = new Map()
-  for (const t of teamOptions()) {
-    const e = readEtalon(t.id, modeUp)
-    if (!e.exists) continue
+  for (const [team, e] of etalons) {
+    if (!e.exists || !e.pin?.ok) continue
     for (const n of e.numbers) {
       if (!owners.has(n)) owners.set(n, new Set())
-      owners.get(n).add(t.id)
+      owners.get(n).add(team)
     }
   }
   const unique = new Map()
@@ -294,38 +298,51 @@ function buildTeamByEtalonNumber(modeUp) {
 
 // ── снимок ───────────────────────────────────────────────────────────────────
 
-export async function buildBrief({
-  link,
-  team = "",
-  tag = "",
-  mode = "QG",
-  runKind = "auto",
-  withMessages = false,
-} = {}, cfg = testopsConfig()) {
+export async function collectLaunch({ link, tag = "" } = {}, cfg = testopsConfig()) {
   const launchId = parseLaunchId(link)
   const launch = await getLaunch(cfg, launchId)
+  const projectId = launch?.projectId ?? null
+  const [statistic, results, tagged] = await Promise.all([
+    getStatistic(cfg, launchId),
+    loadResults(cfg, launchId),
+    loadTaggedIds(cfg, projectId, tag),
+  ])
+  const registry = loadTeamJobs()
+  const ids = [...new Set(results.rows.map(row => row.testCaseId).filter(id => id != null))]
+  const teams = await resolveTeamByCase(cfg, projectId, ids, registry)
+  const latest = cfg.requireStable ? await getLaunch(cfg, launchId) : launch
+  const unchanged = launch?.closed === true && latest?.closed === true
+    && Boolean(launch.lastModifiedDate) && launch.lastModifiedDate === latest.lastModifiedDate
+  return { cfg, launchId, launch, results, tagged, statistic, registry, teams, unchanged }
+}
+
+export async function buildBrief({
+  link, team = "", tag = "", mode = "QG", runKind = "auto", withMessages = false,
+} = {}, cfg = testopsConfig(), snapshot) {
+  const source = snapshot ?? await collectLaunch({ link, tag }, cfg)
+  const { launchId, launch, results, tagged, statistic, registry, teams } = source
   const projectId = launch?.projectId ?? null
 
   const modeUp = String(mode ?? "QG").toUpperCase()
   if (!MODES.includes(modeUp)) throw new Error(`неизвестный режим «${mode}»: допустимы ${MODES.join(", ")}`)
 
   const warnings = []
-  const teamCanon = String(team ?? "").trim() ? resolveTeam(team) : null
+  if (cfg.requireStable && !source.unchanged) warnings.push("Запуск открыт или его версия не подтверждена. Сводка предварительная.")
+  const teamCanon = String(team ?? "").trim() ? resolveTeam(team, registry) : null
   if (String(team ?? "").trim() && !teamCanon) {
     warnings.push(`команда «${team}» не распознана по реестру — фильтр по команде не применён`)
   }
 
   const etalon = teamCanon
-    ? readEtalon(teamCanon, modeUp)
+    ? etalonsForMode(source, modeUp).get(teamCanon) ?? readEtalon(teamCanon, modeUp)
     : { exists: false, path: null, numbers: new Set(), count: 0, pin: { checked: false, ok: true, message: "нет команды" } }
 
   // Реестр нужен, чтобы имя команды из TestOps («SFA Команда T9») сводилось к канону
   // (TX-T9). Без этого сравнение шло бы «T9» vs «TX-T9» и фильтр всегда давал ноль.
-  const registry = loadTeamJobs()
 
   // Fallback по эталону: тест-кейс без команды в TestOps (Team пустой) определяем
   // по номеру через эталоны всех команд — только когда номер однозначен.
-  const { map: teamByEtalonNumber, ambiguous: ambiguousNumbers } = buildTeamByEtalonNumber(modeUp)
+  const { map: teamByEtalonNumber, ambiguous: ambiguousNumbers } = buildTeamByEtalonNumber(etalonsForMode(source, modeUp))
 
   // Fallback по названию запуска: одно-командный запуск → тесты без Team
   // принадлежат этой команде (закрывает и тесты вне эталона). Применяется
@@ -333,12 +350,6 @@ export async function buildBrief({
   // fallback по имени отключается (иначе чужой тест без Team припишется не той
   // команде — см. gating ниже).
   let launchTeam = teamFromLaunchName(launch?.name, registry)
-
-  const [statistic, results, tagged] = await Promise.all([
-    getStatistic(cfg, launchId),
-    loadResults(cfg, launchId),
-    loadTaggedIds(cfg, projectId, tag),
-  ])
 
   // ── полнота чтения ─────────────────────────────────────────────────────────
   if (!results.complete) {
@@ -384,28 +395,14 @@ export async function buildBrief({
   }
 
   // ── команда для тест-кейсов ────────────────────────────────────────────────
-  const uniqueIds = [...new Set(results.rows.map((r) => r.testCaseId).filter((x) => x !== null && x !== undefined))]
-  // 🔴 Приоритет non-pass: упавшие тест-кейсы получают команду в первую очередь,
-  // без лимита — по ним строится @-список, терять их нельзя при любом N.
-  const priorityIds = [...new Set(
-    results.rows
-      .filter((r) => NON_PASS.has(String(r?.status ?? "").toLowerCase()))
-      .map((r) => r.testCaseId)
-      .filter((x) => x !== null && x !== undefined),
-  )]
-  const { map: teamOfCase, skipped: teamLookupSkipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry, priorityIds)
-  if (teamLookupSkipped > 0) {
-    warnings.push(
-      `команда определена для ${uniqueIds.length - teamLookupSkipped} из ${uniqueIds.length} тест-кейсов `
-        + `(лимит панели ${TEAM_LOOKUP_LIMIT}; упавшие размечены всегда) — сводка прошедших частичная; полный проход делает скилл`,
-    )
-  }
+  const { map: teamOfCase, skipped: teamLookupSkipped } = teams
+  if (teamLookupSkipped > 0) warnings.push(`не получены метаданные Team для ${teamLookupSkipped} кейсов`)
 
   // Гейтинг fallback по имени: если в строках больше одной команды — не приписываем
   // «бесхозные» тесты команде из названия (риск B4/L5).
   if (launchTeam) {
     const distinctTeams = new Set([...teamOfCase.values()].filter(Boolean))
-    if (distinctTeams.size > 1) {
+    if ([...distinctTeams].some(team => team !== launchTeam)) {
       warnings.push(
         `название запуска указывает на ${launchTeam}, но в результатах ${distinctTeams.size} команд — `
           + "fallback по имени отключён: тесты без Team не приписаны команде (см. «упали вне фильтра»)",
@@ -420,6 +417,7 @@ export async function buildBrief({
     teamCanon,
     etalon,
     taggedIds: tagged.ids,
+    hasTagFilter: Boolean(String(tag ?? "").trim()),
     teamOfCase,
     launchTeam,
     teamByEtalonNumber,
@@ -617,6 +615,7 @@ export async function buildBrief({
         // Гейт «эталон не пересекается с запуском»: цифры недействительны.
         mismatch,
         pin: etalon.pin ?? null,
+        revision: etalon.revision,
       },
       // Блокирует ли снимок раздачу (гейт эталона). Панель обязана показать это
       // до кнопки «запустить», а не после.
@@ -643,7 +642,7 @@ export async function buildBrief({
       skippedExcluded: res.skippedNumbers.length,
       matchedByTeam: res.matchedByTeam,
       includedByTag: res.includedByTag,
-      partial: teamLookupSkipped > 0 || Boolean(cfg.runRequest && (!tagged.complete || (tag && !projectId))),
+      partial: teamLookupSkipped > 0 || !tagged.complete || Boolean(tag && !projectId),
       // Полнота чтения — то, чего раньше не было видно в панели.
       complete: results.complete,
       pages: results.pages,
@@ -725,37 +724,20 @@ function compareForSort(a, b) {
 // затем по однозначному номеру эталона, затем по названию запуска). Раньше
 // тег-совпадение добавляло тест в списки ВСЕХ 13 команд — это давало 13 запусков
 // одного и того же теста.
-export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
-  const cfg = testopsConfig()
-  const launchId = parseLaunchId(link)
-  const launch = await getLaunch(cfg, launchId)
-  const projectId = launch?.projectId ?? null
+export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}, snapshot) {
+  const source = snapshot ?? await collectLaunch({ link, tag })
+  const { cfg, launchId, launch, results, tagged, registry, teams: lookup } = source
+  const { map: teamOfCase, skipped } = lookup
   const modeUp = String(mode ?? "QG").toUpperCase()
   const warnings = []
-
-  const [results, tagged] = await Promise.all([
-    loadResults(cfg, launchId),
-    String(tag ?? "").trim() ? loadTaggedIds(cfg, projectId, tag) : Promise.resolve({ ids: new Set(), total: 0, complete: true, error: null }),
-  ])
-
-  const registry = loadTeamJobs()
-  const uniqueIds = [...new Set(results.rows.map((r) => r.testCaseId).filter((x) => x !== null && x !== undefined))]
-  // Приоритет non-pass и здесь: упавшие тест-кейсы размечены всегда (без лимита).
-  const priorityIds = [...new Set(
-    results.rows
-      .filter((r) => NON_PASS.has(String(r?.status ?? "").toLowerCase()))
-      .map((r) => r.testCaseId)
-      .filter((x) => x !== null && x !== undefined),
-  )]
-  const { map: teamOfCase, skipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry, priorityIds)
-  const { map: teamByEtalonNumber } = buildTeamByEtalonNumber(modeUp)
+  const { map: teamByEtalonNumber } = buildTeamByEtalonNumber(etalonsForMode(source, modeUp))
   let launchTeam = teamFromLaunchName(launch?.name, registry)
 
   if (!results.complete) {
     warnings.push(`прочитано ${results.rows.length} из ${results.total} строк — пагинация не сошлась, раздача может быть неполной`)
   }
   if (skipped > 0) {
-    warnings.push(`команда определена не для всех тест-кейсов (лимит ${TEAM_LOOKUP_LIMIT}; упавшие размечены всегда) — раздача частичная`)
+    warnings.push(`не получены метаданные Team для ${skipped} кейсов — раздача частичная`)
   }
   // Гейтинг fallback по имени: в смешанном запуске не приписываем «бесхозные» тесты.
   if (launchTeam) {
@@ -770,8 +752,8 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
   const teamsWithoutEtalon = []
   const teamsWithBadPin = []
 
-  for (const opt of teamOptions()) {
-    const etalon = readEtalon(opt.id, modeUp)
+  for (const opt of teamOptions(registry)) {
+    const etalon = etalonsForMode(source, modeUp).get(opt.id)
     const res = filterResults({
       rows: results.rows,
       teamCanon: opt.id,
@@ -814,6 +796,8 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
       etalonExists: etalon.exists,
       etalonCount: etalon.count,
       etalonPin: etalon.pin ?? null,
+      etalonRevision: etalon.revision,
+      dispatchConfig: jobForTeam(opt.id, registry),
       blocked,
       blockedReason: blocked
         ? `эталон ${opt.id}/${modeUp} (${etalon.count} номеров) не пересекается с ${res.launchTeamNumbers.size} номерами команды в запуске — проверь режим QG/RM/HF`
@@ -853,24 +837,21 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
     )
   }
 
-  // Тесты с тегом, у которых команда не определилась: отправить их некуда.
+  // Падения без определённого маршрута по командам блокируют раздачу.
   let unassigned = 0
-  if (tagged.ids.size > 0) {
-    for (const row of results.rows) {
-      if (row?.testCaseId === null || row?.testCaseId === undefined) continue
-      if (!tagged.ids.has(row.testCaseId)) continue
+  const knownTeams = new Set(CANON_TEAMS)
+  for (const row of results.rows) {
       const status = String(row?.status ?? "").toLowerCase()
-      if (!NON_PASS.has(status)) continue
+      if (status !== "failed" && status !== "broken") continue
       const number = testNumber(row?.name)
       const canon = teamOfCase.get(row.testCaseId)
         || (number ? teamByEtalonNumber.get(number) : "")
         || launchTeam
         || ""
-      if (!canon) unassigned += 1
-    }
+      if (!knownTeams.has(canon)) unassigned += 1
   }
   if (unassigned > 0) {
-    warnings.push(`${unassigned} тестов с тегом «${tag}» без определённой команды — в раздачу не попали`)
+    warnings.push(`${unassigned} строк падений без подтверждённой команды`)
   }
 
   teams.sort((a, b) => b.count - a.count)
@@ -887,7 +868,7 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
     teams,
     withFailures: teams.filter((t) => t.count > 0).length,
     totalTests: teams.reduce((s, t) => s + t.count, 0),
-    partial: skipped > 0,
+    partial: skipped > 0 || !results.complete || !tagged.complete || unassigned > 0,
     warnings,
   }
 }

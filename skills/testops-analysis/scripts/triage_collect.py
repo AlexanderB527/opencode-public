@@ -31,6 +31,8 @@ import argparse
 import datetime
 import json
 import sys
+import re
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -51,12 +53,31 @@ CHAT_OWNER_ORDER = ["система", "автотест", "дефект", "тр�
 OWNER_ICON = {"дефект": "🔴", "автотест": "🟡", "система": "⚪", "триаж": "❓"}
 
 
-def collect(launch_id: int, with_trace: bool = True, page_size: int = 100) -> dict:
-    """Собирает и классифицирует все не-PASS результаты запуска."""
-    launch = get_launch(launch_id)
-    launch_name = str(launch.get("name") or launch_id)
+def read_snapshot(root, snapshot_id, launch_id, base_url):
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", snapshot_id):
+        raise ValueError("неверный ID снимка плагина")
+    path = root / "testops-handoff" / (snapshot_id + ".json")
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    if (snapshot.get("version") != 1 or snapshot.get("launchId") != launch_id
+            or snapshot.get("source") != base_url.rstrip("/")
+            or snapshot.get("expires", 0) <= time.time() * 1000):
+        raise ValueError("снимок устарел или не соответствует запуску и источнику TestOps")
+    rows, scan = snapshot["rows"], snapshot["scan"]
+    ids = {str(row.get("id", "")) for row in rows}
+    if (not scan.get("complete") or len(rows) != scan["total"]
+            or len(ids) != len(rows) or any(not result_id.isdecimal() for result_id in ids)):
+        raise ValueError("снимок плагина неполный")
+    return snapshot
 
-    rows, info = scan_flat(launch_id, page_size)
+
+def collect(launch_id: int, with_trace: bool = True, page_size: int = 100, snapshot=None) -> dict:
+    """Собирает и классифицирует все не-PASS результаты запуска."""
+    if snapshot is None:
+        launch = get_launch(launch_id)
+        rows, info = scan_flat(launch_id, page_size)
+    else:
+        launch, rows, info = snapshot["launch"], snapshot["rows"], snapshot["scan"]
+    launch_name = str(launch.get("name") or launch_id)
     if not info["complete"]:
         raise RuntimeError(
             f"неполный скан: обработано {info['rows_scanned']} из {info['total']} строк")
@@ -377,6 +398,7 @@ def main() -> int:
     ap.add_argument("--code", default=None,
                     help='Кодовая строка от плагина: "TRIAGE::RERUN launch=1367360" '
                          "(ID и уровень берутся из неё)")
+    ap.add_argument("--snapshot-id", help="ID проверенного снимка плагина")
     ap.add_argument("--root", default=None, help="Корень артефактов (по умолчанию ~/.qa-artifacts)")
     ap.add_argument("--rules", default=None, help="Путь к triage_rules.json")
     ap.add_argument("--no-trace", action="store_true",
@@ -417,8 +439,10 @@ def main() -> int:
     init_state(cfg, token)
 
     try:
+        snapshot = (read_snapshot(root, args.snapshot_id, args.launch_id, cfg["testops_base_url"])
+                    if args.snapshot_id else None)
         result = collect(args.launch_id, with_trace=not args.no_trace,
-                         page_size=cfg.get("page_size", 100))
+                         page_size=cfg.get("page_size", 100), snapshot=snapshot)
     except Exception as e:  # noqa: BLE001 — сеть/пагинация/скан
         print(f"ОШИБКА разбора рерана: {e}")
         return 1

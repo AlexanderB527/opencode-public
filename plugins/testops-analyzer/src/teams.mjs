@@ -80,8 +80,7 @@ export function loadTeamJobs() {
 }
 
 // Список для селекта: только включённые команды, в порядке канона.
-export function teamOptions() {
-  const jobs = loadTeamJobs()
+export function teamOptions(jobs = loadTeamJobs()) {
   return CANON_TEAMS.map((key) => ({
     id: key,
     job: jobs[key]?.job ?? null,
@@ -92,8 +91,8 @@ export function teamOptions() {
 
 // Jenkins-джоба команды для рерана: DEBUG/<TEAM> + боевые параметры.
 // Дефолты совпадают со скиллом (dispatch_team_reruns.py): env=qa, parallel=15, rerun=1.
-export function jobForTeam(canon) {
-  const conf = loadTeamJobs()[canon]
+export function jobForTeam(canon, registry = loadTeamJobs()) {
+  const conf = registry[canon]
   if (!conf) return null
   return {
     canon,
@@ -102,6 +101,9 @@ export function jobForTeam(canon) {
     parallel: String(conf.parallel ?? "15"),
     rerun: String(conf.rerun ?? "1"),
     enabled: conf.enabled !== false,
+    browser: conf.browser,
+    browserVersion: conf.browserVersion,
+    branch: conf.branch,
   }
 }
 

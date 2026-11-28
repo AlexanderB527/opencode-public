@@ -25,6 +25,11 @@ const BRIEF_IN = {
   additionalProperties: false,
 }
 
+const RERUN_IN = {
+  ...BRIEF_IN,
+  properties: { ...BRIEF_IN.properties, planId: { type: "string" }, autoDispatch: { type: "boolean" } },
+}
+
 const EMPTY_IN = { type: "object", properties: {}, additionalProperties: false }
 
 // Данные передаём JSON-строкой: одна схема на все методы, окно само разбирает.
@@ -40,7 +45,7 @@ export const TestopsAnalyzerRpc = Rpc.define({
     // План рерана без запуска: джоба, число тестов, @-список.
     rerunPreview: { input: BRIEF_IN, output: TEXT },
     // Фактический запуск Jenkins-джобы рерана (по подтверждению).
-    rerun: { input: BRIEF_IN, output: TEXT },
+    rerun: { input: RERUN_IN, output: TEXT },
   },
   events: {},
 })

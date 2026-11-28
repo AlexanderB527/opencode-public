@@ -10,16 +10,19 @@
 //
 // Расчёт фильтров повторяет скилл testops-analysis (команда ИЛИ тег тестировщика,
 // эталоны QG/RM/HF), но выполняется по REST прямо в плагине — без python.
+import { createHash } from "node:crypto"
+import { saveTriageSnapshot } from "./src/handoff.mjs"
+import { parseLaunchId, testopsConfig } from "./src/api.mjs"
 import { Plugin } from "@opencode/plugin"
 import { TestopsAnalyzerRpc } from "./src/rpc.ts"
-import { buildBrief } from "./src/brief.mjs"
+import { buildBrief, collectLaunch } from "./src/brief.mjs"
 import { buildPrompt } from "./src/prompt.mjs"
 import { remember, stateSnapshot } from "./src/state.mjs"
 import { MODES, teamOptions } from "./src/teams.mjs"
 import { rerunPreview, rerunTeam, rerunAllTeams } from "./src/dispatch.mjs"
 import { truncateTags } from "./src/tags.mjs"
 import { collectTeamReruns } from "./src/brief.mjs"
-import { TTL, cacheKey, markCache, withCache } from "./src/cache.mjs"
+import { cacheKey } from "./src/cache.mjs"
 import { registerCodeMode } from "./src/code-mode/tools.ts"
 
 // ── сетевые ошибки по-человечески ────────────────────────────────────────────
@@ -57,15 +60,78 @@ function briefParams(input) {
   }
 }
 
-// Снимок кешируется по набору параметров: смена команды не должна отдавать чужой результат.
-async function briefCached(input, { forDispatch = false } = {}) {
+const inFlight = new Map()
+const dispatchInFlight = new Set()
+const launchCache = new Map()
+
+async function launchSnapshot(params, fresh = false) {
+  const cfg = { ...testopsConfig(), requireStable: true, freshMetadata: fresh }
+  if (fresh) return collectLaunch(params, cfg)
+  const key = cacheKey("launch", { source: cfg.url, credential: createHash("sha256").update(cfg.token).digest("hex"), launchId: parseLaunchId(params.link), tag: params.tag })
+  const previous = launchCache.get(key)
+  if (previous && previous.expires > Date.now()) return previous.snapshot
+  if (inFlight.has(key)) return inFlight.get(key)
+  const work = collectLaunch(params, cfg).then(snapshot => {
+    if (snapshot.unchanged && snapshot.results.complete && snapshot.tagged.complete && !snapshot.teams.skipped) {
+      if (launchCache.size >= 4) launchCache.delete(launchCache.keys().next().value)
+      launchCache.set(key, { snapshot, expires: Date.now() + 30_000 })
+    }
+    return snapshot
+  }).finally(() => inFlight.delete(key))
+  inFlight.set(key, work)
+  return work
+}
+
+async function briefCached(input) {
   const params = briefParams(input)
-  const key = cacheKey("brief", params)
-  const res = await withCache(key, TTL.brief, () => buildBrief(params), {
-    force: forDispatch || Boolean(input?.force),
-    allowStale: !forDispatch,
-  })
-  return markCache(res.value, res)
+  const source = await launchSnapshot(params, Boolean(input?.force))
+  return buildBrief(params, source.cfg, source)
+}
+
+async function planDispatch(input, fresh = false) {
+  const params = briefParams(input)
+  const source = await launchSnapshot(params, fresh || Boolean(input?.force))
+  const snap = await buildBrief(params, source.cfg, source)
+  if (!source.unchanged || !source.statistic || snap.filtered?.partial
+      || !snap.integrity?.canDispatch || !snap.filtered?.complete
+      || (params.team.trim() && !snap.filters?.teamCanon)
+      || snap.noNumberNonPass?.some(row => row.status !== "skipped")) {
+    return { error: "Состав TestOps не подтверждён: проверь закрытие запуска, полноту, метаданные и статистику", blocked: true }
+  }
+
+  const teamCanon = snap.filters.teamCanon
+  let preview
+  if (teamCanon) {
+    if (snap.nonPassedExcluded.some(row => row.status !== "skipped" && !row.team)) {
+      return { error: "Есть упавшие тесты без подтверждённой команды", blocked: true }
+    }
+    const etalon = snap.filters.etalon
+    if (!etalon.exists || !etalon.pin?.ok) {
+      return { error: "Эталон команды отсутствует или повреждён", blocked: true }
+    }
+    const args = {
+      teamCanon,
+      nonPassedNumbers: snap.nonPassed.filter(row => row.rerun !== false).map(row => row.number),
+      newFailedNumbers: snap.newFailed.map(row => row.number),
+    }
+    preview = { all: false, plan: rerunPreview(args, source.registry), args, etalonRevision: etalon.revision, filtered: snap.filtered, newFailedCount: snap.filtered.newFailed ?? 0 }
+  } else {
+    const all = await collectTeamReruns(params, source)
+    if (all.partial || all.teams.some(team => team.blocked || !team.tagsOk
+        || (team.count && (!team.etalonExists || !team.etalonPin?.ok)))) {
+      return { error: "Состав по командам не подтверждён", blocked: true, warnings: all.warnings }
+    }
+    preview = { ...all, all: true }
+  }
+  const planId = createHash("sha256").update(JSON.stringify({
+    launchId: source.launchId,
+    modified: source.launch.lastModifiedDate,
+    mode: params.mode,
+    tag: params.tag,
+    rows: source.results.rows.map(row => [String(row.id), row.status]).sort(([a], [b]) => a.localeCompare(b)),
+    plans: preview.all ? preview.teams : [preview.plan, preview.etalonRevision],
+  })).digest("hex")
+  return { ...preview, planId, registry: source.registry }
 }
 
 // ── текстовый рендер для tool ────────────────────────────────────────────────
@@ -203,76 +269,53 @@ export default Plugin.define({
 
       // analyze = снимок + готовый промпт + запоминание настроек для следующего открытия панели.
       analyze: async (input) => safe((async () => {
-        const snap = await briefCached(input)
-        const prompt = buildPrompt(snap)
+        const params = briefParams(input)
+        const source = await launchSnapshot(params, Boolean(input?.force))
+        const snap = await buildBrief(params, source.cfg, source)
+        let prompt = buildPrompt(snap)
+        if (snap.runKind.value === "rerun") {
+          if (!source.unchanged || !source.statistic || !snap.filtered.complete || !snap.integrity.statistic.ok) {
+            return JSON.stringify({ error: "Сбор рерана не подтверждён. Перечитай закрытый запуск перед классификацией." })
+          }
+          const id = await saveTriageSnapshot(source)
+          const firstLine = prompt.indexOf("\n")
+          prompt = prompt.slice(0, firstLine) + " snapshot=" + id + prompt.slice(firstLine)
+          prompt += "\nДля классификации вызови triage_collect.py с --launch-id " + source.launchId
+            + " --snapshot-id " + id + ". Используй этот снимок для состава рерана."
+        }
         const state = remember(briefParams(input))
         return JSON.stringify({ prompt, state, launch: snap.launch, filtered: snap.filtered, runKind: snap.runKind })
       })()),
 
-      // План рерана без запуска. Если команда не выбрана — план по ВСЕМ командам.
-      rerunPreview: async (input) => safe((async () => {
-        const snap = await briefCached(input)
+      rerunPreview: async input => safe(planDispatch(input).then(({ registry, ...preview }) => JSON.stringify(preview))),
 
-        // Гейт эталона: план не строится, если эталон не подошёл к запуску —
-        // иначе пользователь увидит «N тестов» и запустит неверный набор.
-        if (snap.filters?.etalon?.mismatch) {
+      rerun: async input => safe((async () => {
+        const { registry, ...preview } = await planDispatch(input, true)
+        if (preview.error) return JSON.stringify(preview)
+        if (input?.planId && input.planId !== preview.planId) {
+          return JSON.stringify({ error: "План изменился. Проверь новый состав и подтверди повторно.", blocked: true, preview })
+        }
+        if (!input?.planId && input?.autoDispatch !== true) {
+          return JSON.stringify({ error: "Сначала сформируй и подтверди план рерана.", blocked: true, preview })
+        }
+        if (dispatchInFlight.has(preview.planId)) {
+          return JSON.stringify({ error: "Этот план уже отправляется в Jenkins", blocked: true })
+        }
+        dispatchInFlight.add(preview.planId)
+        try {
+          if (!preview.all) return JSON.stringify({ all: false, ok: true, ...await rerunTeam(preview.args, registry) })
+          const results = await rerunAllTeams(preview.teams, registry)
+          const byStatus = value => results.filter(row => row.status === value).length
           return JSON.stringify({
-            error: (snap.warnings ?? []).find((w) => w.startsWith("ЭТАЛОН НЕ ПЕРЕСЕКАЕТСЯ"))
-              ?? "эталон не пересекается с запуском — проверь режим QG/RM/HF",
-            blocked: true,
-            filtered: snap.filtered,
-          })
-        }
-
-        if (!snap.filters?.teamCanon) {
-          const all = await collectTeamReruns({ link: input.link, mode: briefParams(input).mode, tag: briefParams(input).tag })
-          return JSON.stringify({ all: true, ...all })
-        }
-
-        const plan = rerunPreview({
-          teamCanon: snap.filters.teamCanon,
-          nonPassedNumbers: (snap.nonPassed ?? []).filter((r) => r.rerun !== false).map((r) => r.number),
-          newFailedNumbers: (snap.newFailed ?? []).map((r) => r.number),
-        })
-        return JSON.stringify({ all: false, plan, filtered: snap.filtered, newFailedCount: snap.filtered?.newFailed ?? 0 })
-      })()),
-
-      // Фактический запуск Jenkins-джобы. Команда не выбрана → fan-out по всем командам.
-      rerun: async (input) => safe((async () => {
-        const snap = await briefCached(input, { forDispatch: true })
-        if (snap.filtered?.complete !== true || snap.filtered?.partial) {
-          return JSON.stringify({ error: "снимок TestOps неполный — отправка в Jenkins заблокирована", blocked: true })
-        }
-
-        if (!snap.filters?.teamCanon) {
-          const all = await collectTeamReruns({ link: input.link, mode: briefParams(input).mode, tag: briefParams(input).tag })
-          if (all.partial) {
-            return JSON.stringify({ error: "состав по командам неполный — отправка в Jenkins заблокирована", blocked: true })
-          }
-          const results = await rerunAllTeams(all.teams)
-          const byStatus = (s) => results.filter((r) => r.status === s).length
-          return JSON.stringify({
-            all: true,
-            launch: all.launch,
-            totalTests: all.totalTests,
-            withFailures: all.withFailures,
-            triggered: byStatus("triggered"),
-            alreadyDispatched: byStatus("already_dispatched"),
+            all: true, launch: preview.launch, totalTests: preview.totalTests,
+            withFailures: preview.withFailures, warnings: preview.warnings, results,
+            triggered: byStatus("triggered"), alreadyDispatched: byStatus("already_dispatched"),
             noFailures: byStatus("no_failures"),
             errors: byStatus("error") + byStatus("no_job") + byStatus("disabled"),
-            warnings: all.warnings,
-            results,
           })
+        } finally {
+          dispatchInFlight.delete(preview.planId)
         }
-
-        const result = await rerunTeam({
-          teamCanon: snap.filters.teamCanon,
-          nonPassedNumbers: (snap.nonPassed ?? []).filter((r) => r.rerun !== false).map((r) => r.number),
-          newFailedNumbers: (snap.newFailed ?? []).map((r) => r.number),
-          etalonMismatch: Boolean(snap.filters?.etalon?.mismatch),
-          mismatchReason: (snap.warnings ?? []).find((w) => w.startsWith("ЭТАЛОН НЕ ПЕРЕСЕКАЕТСЯ")) ?? null,
-        })
-        return JSON.stringify({ all: false, ok: true, ...result })
       })()),
     })
 

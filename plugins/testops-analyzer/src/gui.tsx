@@ -187,7 +187,7 @@ function AnalyzerPanel(props) {
       setSnap(res)
       // Автозапуск Jenkins и по кнопке «проверить» (если переключатель включён).
       // allowAuto=false — когда check вызывается внутри analyze (там реран стартует сам).
-      if (allowAuto && autoRerun()) await confirmRerun()
+      if (allowAuto && autoRerun()) await confirmRerun(true)
     } catch (e) {
       setError(String(e?.message ?? e))
     } finally {
@@ -231,7 +231,7 @@ function AnalyzerPanel(props) {
     // Сначала подгружаем снапшот, чтобы результат и ссылка на билд были видны.
     if (shouldAutoRerun) {
       if (!snap()) await check(true, false)
-      await confirmRerun()
+      await confirmRerun(true)
     }
   }
 
@@ -242,13 +242,13 @@ function AnalyzerPanel(props) {
     try {
       const res = JSON.parse(await rpc().rerunPreview(params()))
       if (res?.error) { setRerunErr(res.error); return }
-      setRerunPlan(res.all ? { all: true, ...res } : { all: false, plan: res.plan })
+      setRerunPlan(res)
     } catch (e) {
       setRerunErr(String(e?.message ?? e))
     }
   }
 
-  const confirmRerun = async () => {
+  const confirmRerun = async (automatic = false) => {
     setRerunBusy(true); setRerunErr(null)
     // Контекст отчёта фиксируем ДО запроса: если пользователь потом поменяет
     // форму, отчёт всё равно останется про тот запуск, который реально был.
@@ -261,9 +261,10 @@ function AnalyzerPanel(props) {
     })
     setReport(null)
     try {
-      const res = JSON.parse(await rpc().rerun(params()))
+      const res = JSON.parse(await rpc().rerun({ ...params(), ...(automatic ? { autoDispatch: true } : { planId: rerunPlan()?.planId }) }))
       if (res?.error) {
         setRerunErr(res.error)
+        if (res.preview) setRerunPlan(res.preview)
         try { ctx.ui?.toast?.show?.({ title: "Реран НЕ запущен", description: res.error, variant: "error" }) } catch { /* тост не критичен */ }
         return
       }
@@ -285,7 +286,7 @@ function AnalyzerPanel(props) {
   // Кнопка «отправить на реран»: если автозапуск включён — сразу запускаем,
   // иначе показываем план и ждём подтверждения.
   const onRerunClick = async () => {
-    if (autoRerun()) await confirmRerun()
+    if (autoRerun()) await confirmRerun(true)
     else await previewRerun()
   }
 

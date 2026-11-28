@@ -117,12 +117,13 @@ export function filterResults({
   teamCanon = null,
   etalon = { exists: false, numbers: new Set() },
   taggedIds = new Set(),
+  hasTagFilter = taggedIds.size > 0,
   teamOfCase = new Map(),
   launchTeam = null,
   teamByEtalonNumber = new Map(),
 } = {}) {
   const hasTeam = Boolean(teamCanon);
-  const hasTag = taggedIds.size > 0;
+  const hasTag = hasTagFilter;
   const etalonNumbers = etalon?.numbers ?? new Set();
   const etalonExists = Boolean(etalon?.exists);
 
