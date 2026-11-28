@@ -8,15 +8,15 @@
     Testops_checkerData/list_Test/<TEAM>/etalon_<HF|QG|RM>.txt
         -> qa-analysis-data/etalons/<TEAM>/etalon_<HF|QG|RM>.txt
 
-`results/` в `qa-analysis-data` уже на месте и НЕ трогается.
+`results/` в `qa-analysis-data` НЕ используется: история прогонов в ветку не пишется.
 
 Безопасность:
   - по умолчанию — dry-run: печатает план (что и куда перенесётся), ничего не пишет;
   - реальный перенос — только с `--push --yes` (двухфлаговое подтверждение);
-  - push делается одним коммитом через git (git_data.push_files), результаты не задеваются.
+  - push делается одним коммитом через git (git_data.push_files).
 
-После успешного переноса операторам нужно: `fetch_etalons.py --refresh` и
-`fetch_results.py --all`, а `list_Test/` из кодовой ветки убирается отдельным PR.
+После успешного переноса операторам нужно: `fetch_etalons.py --refresh`,
+а `list_Test/` из кодовой ветки убирается отдельным PR.
 
 Использование:
   py -X utf8 migrate_data_branch.py --dry-run          # план
@@ -104,7 +104,7 @@ def main() -> int:
     repo = str(cfg.get("etalons_repo") or SRC_DEFAULTS["etalons_repo"])
     src_branch = args.src_branch or SRC_DEFAULTS["etalons_branch"]
     src_path = (args.src_path or SRC_DEFAULTS["etalons_path"]).strip("/")
-    dst_branch = args.dst_branch or cfg.get("results_branch") or DST_DEFAULTS["branch"]
+    dst_branch = args.dst_branch or DST_DEFAULTS["branch"]
     dst_path = (args.dst_path or DST_DEFAULTS["path"]).strip("/")
 
     if not git_data.git_available():
@@ -153,7 +153,7 @@ def main() -> int:
     else:
         print(f"СТАТУС: OK — перенесено {len(items)} эталонов, коммит {sha}")
         print(f"Дальше: убрать {src_path}/ из {src_branch} (отдельный PR),")
-        print("        операторы: fetch_etalons.py --refresh  и  fetch_results.py --all")
+        print("        операторы: fetch_etalons.py --refresh")
     return 0
 
 

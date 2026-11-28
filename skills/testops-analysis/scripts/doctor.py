@@ -273,13 +273,12 @@ def main() -> int:
     testops_ok = bool(testops_env or testops_cfg)
     testops_src = f"env {token_env}" if testops_env else ("config.json" if testops_cfg else "—")
 
-    # --- git: единственный транспорт для данных (эталоны и база результатов) ---
+    # --- git: единственный транспорт для эталонов (результаты в ветку не пишутся) ---
     git_version = git_data.git_available()
     bb_project = cfg.get("etalons_project") or "AUTOTEST"
     bb_repo_name = cfg.get("etalons_repo") or "sfa"
     bb_base = (cfg.get("bitbucket_base_url") or "https://example.invalid").rstrip("/")
     bb_branch = cfg.get("etalons_branch") or "qa-analysis-data"
-    results_branch = cfg.get("results_branch") or "qa-analysis-data"
     bb_repo = f"{bb_project}/{bb_repo_name}"
 
     def browse_url(branch, path):
@@ -294,8 +293,8 @@ def main() -> int:
     print(f"  artifacts root: {root}")
     print(f"  эталоны (кэш):  {ETALONS_DIR}")
     print(f"  эталоны (ветка): {browse_url(bb_branch, 'etalons')}")
-    print(f"  результаты (кэш): {RESULTS_DIR}")
-    print(f"  результаты (ветка): {browse_url(results_branch, 'results')}")
+    print(f"  результаты (локально): {RESULTS_DIR}")
+    print(f"  результаты в ветку: НЕ публикуются")
     print(f"  config dir:     {CONFIG_DIR}")
 
     # --- поставка: правила и эталоны ---
@@ -338,14 +337,13 @@ def main() -> int:
     print(f"[{'OK' if autotesters_ok else '—'}] autotesters.json ({autotesters_path}) "
           f"— реестр персональных Jenkins-джоб (шаблон: config/autotesters.example.json)")
 
-    # --- база результатов (кэш) ---
+    # --- результаты разбора (только локально) ---
     results_teams = sorted(p.name for p in RESULTS_DIR.iterdir() if p.is_dir()) \
         if RESULTS_DIR.exists() else []
     results_launches = len(list(RESULTS_DIR.glob("*/launches/*.json"))) if RESULTS_DIR.exists() else 0
-    print(f"[{'OK' if results_teams else '—'}] база результатов (кэш): {len(results_teams)} команд, "
-          f"{results_launches} прогонов" + (f" ({', '.join(results_teams[:6])})" if results_teams else ""))
-    if not results_teams:
-        print(f"       → скачать: py -X utf8 {QA_HOME / 'scripts' / 'fetch_results.py'} --all")
+    print(f"[{'OK' if results_teams else '—'}] результаты разбора (локально): {len(results_teams)} команд, "
+          f"{results_launches} прогонов" + (f" ({', '.join(results_teams[:6])})" if results_teams else "")
+          + " · в git-ветку не публикуются")
 
     # --- гигиена поставляемого пакета ---
     hygiene = package_hygiene()

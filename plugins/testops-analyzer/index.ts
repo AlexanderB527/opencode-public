@@ -1,5 +1,9 @@
 // Server-часть плагина «Разбор автотестов TestOps».
 //
+// Плагин называется testops-analyzer, чтобы не путаться со скиллом
+// testops-analysis: плагин считает и запускает, скилл разбирает.
+// Каталог при этом остался plugins/testops-analyzer — имя видно только в исходниках.
+//
 // Два потребителя:
 //   1. GUI-панель — через ctx.rpc (brief/analyze), данные считаются в Node;
 //   2. модель — через tool testops_analyzer_brief (тот же расчёт, текстовый рендер).
@@ -118,6 +122,24 @@ function renderBrief(snap) {
   const tags = truncateTags(snap.rerunTags ?? "", { maxChars: 3000 })
   const warnings = (snap.warnings ?? []).map((w) => `- ${w}`)
 
+  // Целостность: сходимость счёта и сверка @-списка по множествам (а не по длине).
+  // Показываем до списка — иначе модель примет расхождение за норму.
+  const integrity = snap.integrity
+  if (integrity) {
+    const t = integrity.tags ?? {}
+    const st = integrity.statistic ?? {}
+    head.push(
+      `Целостность: счёт ${integrity.scan?.ok ? "сходится" : "НЕ сходится"}`
+        + ` · со статистикой TestOps ${st.checked ? (st.ok ? "совпадает" : "РАСХОДИТСЯ") : (integrity.scanTotals?.ok === false ? "РАСХОДИТСЯ" : "не сверялось")}`
+        + ` · учёт упавших ${integrity.accounting?.ok ? "сходится" : "НЕ сходится"}`
+        + ` · @-список ${t.blocked ? "заблокирован (гейт эталона)" : t.ok ? "согласован" : "НЕ согласован"}`
+        + ` (токенов ${t.tokens ?? 0} · уникальных ${t.unique ?? 0} · ожидалось ${t.expected ?? 0})`,
+    )
+    if (integrity.canDispatch === false) {
+      head.push("ВНИМАНИЕ: реран по этому снимку запускать НЕЛЬЗЯ — сначала устрани расхождения.")
+    }
+  }
+
   const out = [...head]
   if (tags.text) {
     out.push(
@@ -125,7 +147,12 @@ function renderBrief(snap) {
       `@-список для Jenkins (${tags.total} тестов${tags.truncated ? ", показана часть" : ""}):`,
       tags.text,
     )
-    if (tags.truncated) out.push("(полный список — попроси отдельно или открой панель)")
+    if (tags.truncated) {
+      out.push(
+        `(список обрезан: ${tags.count ?? "?"} из ${tags.total} — копировать отсюда НЕЛЬЗЯ, `
+          + "полный @-список только из панели, кнопка «копировать @-список»)",
+      )
+    }
   } else {
     out.push("", "Не прошедших тестов нет.")
   }
@@ -136,6 +163,21 @@ function renderBrief(snap) {
     return `@${r.number || "—"} ${r.status}${mark} ${r.name}`
   })
   if (preview.length) out.push("", "Первые упавшие:", ...preview)
+
+  // 🔴 Упали, но не прошли фильтр команды/тега — видны отдельно, не в @-списке.
+  const excl = snap.nonPassedExcluded ?? []
+  if (excl.length) {
+    const byReason = {}
+    for (const e of excl) byReason[e.reason] = (byReason[e.reason] ?? 0) + 1
+    out.push("", `⚠️ Упали, но НЕ попали в фильтр (${excl.length}) — в @-список не входят:`);
+    out.push("   причины: " + Object.entries(byReason).map(([k, v]) => `${k}=${v}`).join(", "))
+    out.push(...excl.slice(0, 8).map((e) => `   @${e.number} ${e.status} (${e.reason}) ${e.name}`))
+  }
+  const noNum = snap.noNumberNonPass ?? []
+  if (noNum.length) {
+    out.push("", `⚠️ Упали без распознанного номера (${noNum.length}) — проверить вручную:`);
+    out.push(...noNum.slice(0, 8).map((e) => `   ${e.status} ${e.name}`))
+  }
 
   return [
     ...out,
@@ -241,8 +283,8 @@ export default Plugin.define({
           "Снимок запуска TestOps по ссылке: статистика, фильтр по команде (team_jobs) и тегу тестировщика, "
           + "режим QG/RM/HF, основной прогон или реран, список не прошедших тестов с номерами @NN.NN. "
           + "Правила фильтрации совпадают со скиллом testops-analysis. "
-          + "Для РЕРАНА разбор делает скилл testops-rerun-triage (кодовое слово TRIAGE::RERUN, режим classify); "
-          + "для основного прогона — скилл testops-analysis.",
+          + "Дальше разбор делает скилл testops-analysis: для РЕРАНА — режим classify (кодовое слово TRIAGE::RERUN), "
+          + "для основного прогона — режим разбора запуска.",
         input: {
           type: "object",
           properties: {

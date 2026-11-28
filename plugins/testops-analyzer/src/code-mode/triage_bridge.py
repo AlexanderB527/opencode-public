@@ -8,13 +8,21 @@ import urllib.error
 from urllib.parse import urlsplit
 from pathlib import Path
 
-default_skill = Path(__file__).resolve().parents[4] / "skills" / "testops-rerun-triage"
-skill = Path(os.environ.get("TESTOPS_CODE_MODE_TRIAGE_HOME", default_skill))
-if not (skill / "scripts" / "classify_rerun.py").is_file():
+default_skill = Path(__file__).resolve().parents[4] / "skills" / "testops-analysis"
+# Скилл живёт либо рядом с плагином (playbook: skills/testing-skills), либо в рабочей
+# установке OpenCode — без второго пути ветка rerun молча возвращает UNAVAILABLE.
+candidates = [
+    Path(os.environ["TESTOPS_CODE_MODE_TRIAGE_HOME"]) if os.environ.get("TESTOPS_CODE_MODE_TRIAGE_HOME") else None,
+    default_skill,
+    Path(__file__).resolve().parents[4] / "skills" / "testing-skills" / "testops-analysis",
+    Path.home() / ".config" / "opencode" / "skills" / "testops-analysis",
+]
+skill = next((p for p in candidates if p and (p / "scripts" / "triage_collect.py").is_file()), None)
+if skill is None:
     sys.exit(4)
 os.environ["QA_HOME"] = str(skill)
 sys.path.insert(0, str(skill / "scripts"))
-import classify_rerun as triage
+import triage_collect as triage
 import testops_client as client
 
 

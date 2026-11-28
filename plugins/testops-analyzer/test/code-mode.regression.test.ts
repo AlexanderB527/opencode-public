@@ -2,10 +2,11 @@ import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
 import { createServer } from "node:http"
 import https from "node:https"
 import { syncBuiltinESMExports } from "node:module"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
@@ -67,11 +68,22 @@ test("bounded and old JS briefs agree on grouped rows, skipped and tag filter", 
 })
 
 const exec = promisify(execFile)
-const python = process.env.TESTOPS_CODE_MODE_PYTHON || (process.platform === "win32" ? "python.exe" : "python3")
 
 test("Python bridge matches the existing CLI artifact and leaves the artifact root untouched", async t => {
-  try { await exec(python, ["--version"]) }
-  catch { return t.skip("Set TESTOPS_CODE_MODE_PYTHON to an installed Python 3") }
+  // Тот же подбор интерпретатора, что и в адаптере: заглушка Store отвечает exit 0,
+  // поэтому проверяется stdout, а не код возврата.
+  const candidates: [string, string[]][] = process.env.TESTOPS_CODE_MODE_PYTHON
+    ? [[process.env.TESTOPS_CODE_MODE_PYTHON, []]]
+    : process.platform === "win32" ? [["py", ["-3"]], ["python3", []], ["python", []]] : [["python3", []], ["python", []]]
+  let python: string | undefined
+  let prefix: string[] = []
+  for (const [command, args] of candidates) {
+    try {
+      const probe = await exec(command, [...args, "-c", "import sys;print('PY' + str(sys.version_info[0]))"], { windowsHide: true })
+      if (probe.stdout.includes("PY3")) { python = command; prefix = args; break }
+    } catch { /* следующий кандидат */ }
+  }
+  if (!python) return t.skip("Set TESTOPS_CODE_MODE_PYTHON to an installed Python 3")
   const root = await mkdtemp(join(tmpdir(), "testops-code-mode-"))
   let cancel: (() => void) | undefined
   const server = createServer((req, res) => {
@@ -93,10 +105,18 @@ test("Python bridge matches the existing CLI artifact and leaves the artifact ro
     }))
     const bounded = await adapters.triage(42, new AbortController().signal)
     assert.deepEqual(await readdir(root), ["config.json"])
-    const cli = fileURLToPath(new URL("../../../skills/testops-rerun-triage/scripts/classify_rerun.py", import.meta.url))
-    await exec(python, ["-B", cli, "--launch-id", "42", "--json-only"])
+    const cliCandidates = [
+      fileURLToPath(new URL("../../../skills/testops-analysis/scripts/triage_collect.py", import.meta.url)),
+      fileURLToPath(new URL("../../../skills/testing-skills/testops-analysis/scripts/triage_collect.py", import.meta.url)),
+      join(homedir(), ".config", "opencode", "skills", "testops-analysis", "scripts", "triage_collect.py"),
+    ]
+    const cli = cliCandidates.find(path => existsSync(path))
+    if (!cli) return t.skip("Скилл testops-analysis (слитый триаж) не найден ни в репозитории, ни в рабочей установке")
+    // rules_path в артефакте зависит от QA_HOME — сравниваем остальное.
+    const normalize = result => ({ ...result, rules_path: null, generated_at: null })
+    await exec(python, [...prefix, "-B", cli, "--launch-id", "42", "--json-only"], { windowsHide: true })
     const expected = JSON.parse(await readFile(join(root, "triage/42/triage_classification.json"), "utf8"))
-    assert.deepEqual({ ...bounded.result, generated_at: null }, { ...expected, generated_at: null })
+    assert.deepEqual(normalize(bounded.result), normalize(expected))
     assert.equal(bounded.result.stats.gate_ok, true)
     assert.ok(bounded.requests >= 3)
     const controller = new AbortController()

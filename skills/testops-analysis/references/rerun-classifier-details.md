@@ -84,7 +84,7 @@ py -X utf8 classify_rerun.py --rerun-id {rerun_id} --evidence {evidence.json}
 ```
 py -X utf8 classify_rerun.py --rerun-id {rerun_id} --scan [--teams "{T9,TX}"]
 ```
-Скрипт сам сканирует весь запуск (все non-PASS, `message` из TestOps), строит те же группы §5 и `rerun_classification.json` (`mode: scan`). Далее — Слой 2 (`--evidence`) для спорных и LLM-вердикты (`--verdicts`), затем markdown через `render_markdown.py` и публикация через MCP `atlassian` (`confluence-templates.md`).
+Скрипт сам сканирует весь запуск (все non-PASS, `message` из TestOps), строит те же группы §5 и `rerun_classification.json` (`mode: scan`). Далее — Слой 2 (`--evidence`) для спорных и LLM-вердикты (`--verdicts`), затем markdown через `render_markdown.py`. Отчёт остаётся в чате.
 
 Далее (6.1–6.4) — углубление по группам и git-верификация; они уточняют Слой 2, но НЕ заменяют детерминированный Слой 1.
 

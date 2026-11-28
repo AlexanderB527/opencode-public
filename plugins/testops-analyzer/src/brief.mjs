@@ -9,9 +9,9 @@
 // Полный разбор (классификация, публикация) всё равно делается скиллом в сессии.
 import { apiGet, launchUrl, parseLaunchId, testcaseUrl, testopsConfig } from "./api.mjs"
 import { readEtalon, testNumber } from "./etalon.mjs"
-import { buildTags } from "./tags.mjs"
+import { buildTags, verifyTags } from "./tags.mjs"
 import { MODES, loadTeamJobs, normalizeTeam, resolveTeam, teamOptions } from "./teams.mjs"
-import { detectRunKind, etalonCoverage, etalonMismatch, filterResults, NON_PASS_STATUSES, compareNumbers } from "./core.mjs"
+import { detectRunKind, etalonCoverage, etalonMismatch, filterResults, NON_PASS_STATUSES, compareNumbers, verifyScanCounts, verifyAgainstStatistic, verifyExhaustive } from "./core.mjs"
 // Ссылка на страницу Jenkins-джобы команды: нужна в отчёте, который строится
 // сразу после «проверить» (реран ещё не запущен, а ссылки на джобы уже есть).
 import { jobPageUrl } from "./dispatch.mjs"
@@ -102,12 +102,13 @@ async function getStatistic(cfg, id) {
 //   3) totalElements не менялся между страницами (иначе запуск мутирует).
 // complete = дошли до последней страницы И число строк == totalElements И total стабилен.
 async function loadResults(cfg, id) {
-  const rows = []
+  const seen = new Map() // result_id -> row (дедуп: offset-пагинация может дать дубль)
   const totalsSeen = new Set()
   let firstTotal = null
   let totalPages = null
   let lastSeen = null
   let pages = 0
+  let dupes = 0
 
   for (let page = 0; page <= MAX_PAGES; page++) {
     const data = await apiGet(`/api/v2/launch/${id}/test-result/flat?page=${page}&size=${PAGE_SIZE}`, { cfg })
@@ -124,11 +125,19 @@ async function loadResults(cfg, id) {
     if (typeof data?.last === "boolean") lastSeen = data.last
 
     if (!content.length) break
-    rows.push(...content)
+    for (const row of content) {
+      // 🔴 Дедуп по result_id: при мутации запуска (offset-сдвиг страниц) одна
+      // строка может прийти дважды, а другая — пропасть. Уникальные id дают
+      // честный размер, который сверяется с totalElements и statistic.
+      const key = row?.id ?? `${row?.name}|${row?.status}|${row?.testCaseId}|${row?.startTime ?? ""}`
+      if (seen.has(key)) dupes += 1
+      else seen.set(key, row)
+    }
     if (lastSeen === true) break
     if (totalPages !== null && page + 1 >= totalPages) break
   }
 
+  const rows = [...seen.values()]
   const total = firstTotal ?? rows.length
   const totalsStable = totalsSeen.size <= 1
   // API без last/totalPages: единственный сигнал — счётчик. Помечаем как ненадёжный.
@@ -144,6 +153,7 @@ async function loadResults(cfg, id) {
     totalsStable,
     totalValues: [...totalsSeen],
     lastSeen,
+    dupes,
   }
 }
 
@@ -240,14 +250,25 @@ function canonOf(rawTeam, registry) {
 
 // Map(testCaseId -> канон). Возвращает также число тест-кейсов, не попавших
 // в лимит панели (для честного предупреждения о частичности).
-async function resolveTeamByCase(cfg, projectId, ids, registry) {
+//
+// 🔴 precision: упавшие тест-кейсы (priorityIds) резолвятся ВСЕГДА, даже сверх
+// лимита — иначе при большом прогоне их команда не определится и они выпадут из
+// @-списка. Лимит ограничивает только «прошедшие» кейсы: они в реран не идут,
+// и знание их команды нужно лишь для статистики.
+async function resolveTeamByCase(cfg, projectId, ids, registry, priorityIds = []) {
   const out = new Map()
   if (!projectId || !ids.length) return { map: out, skipped: 0, requested: 0 }
-  const toResolve = ids.slice(0, TEAM_LOOKUP_LIMIT)
+  const idSet = new Set(ids)
+  const prio = [...new Set(priorityIds)].filter((id) => idSet.has(id))
+  const prioSet = new Set(prio)
+  const rest = ids.filter((id) => !prioSet.has(id))
+  // Упавшие — без лимита; остальные — до лимита. Итог ≥ lim всегда покрывает priority.
+  const restBudget = Math.max(0, TEAM_LOOKUP_LIMIT - prio.length)
+  const toResolve = [...prio, ...rest.slice(0, restBudget)]
   const resolved = await mapPool(toResolve, TEAM_LOOKUP_CONCURRENCY, (id) =>
     fetchTeamOfTestcase(cfg, projectId, id))
   toResolve.forEach((id, i) => out.set(id, canonOf(resolved[i], registry)))
-  return { map: out, skipped: ids.length - toResolve.length, requested: ids.length }
+  return { map: out, skipped: ids.length - toResolve.length, requested: ids.length, prioritized: prio.length }
 }
 
 // Номер -> команда по эталонам. Только ОДНОЗНАЧНЫЕ номера: если номер есть
@@ -307,8 +328,11 @@ export async function buildBrief({
   const { map: teamByEtalonNumber, ambiguous: ambiguousNumbers } = buildTeamByEtalonNumber(modeUp)
 
   // Fallback по названию запуска: одно-командный запуск → тесты без Team
-  // принадлежат этой команде (закрывает и тесты вне эталона).
-  const launchTeam = teamFromLaunchName(launch?.name, registry)
+  // принадлежат этой команде (закрывает и тесты вне эталона). Применяется
+  // ПОСЛЕ определения команд тест-кейсов: если в строках несколько команд,
+  // fallback по имени отключается (иначе чужой тест без Team припишется не той
+  // команде — см. gating ниже).
+  let launchTeam = teamFromLaunchName(launch?.name, registry)
 
   const [statistic, results, tagged] = await Promise.all([
     getStatistic(cfg, launchId),
@@ -329,11 +353,18 @@ export async function buildBrief({
         + "запуск дописывается прямо сейчас; перечитай после остановки",
     )
   }
-  if (statistic && statistic.total !== results.rows.length) {
+  // 🔴 I1: сверка всего прочитанного со статистикой сервера — ВСЕГДА, независимо
+  // от фильтра команды/тега. При фильтре проверка тем важнее: теряется не команда,
+  // а хвост запуска, и без нее потеря была бы невидима.
+  const scanTotalsMatch = !statistic || statistic.total === results.rows.length
+  if (!scanTotalsMatch) {
     warnings.push(
       `статистика запуска (${statistic.total}) не совпадает с прочитанными результатами `
-        + `(${results.rows.length}) — запуск менялся во время чтения`,
+        + `(${results.rows.length}) — запуск менялся во время чтения или прочитан не полностью`,
     )
+  }
+  if (results.dupes > 0) {
+    warnings.push(`при чтении обнаружено ${results.dupes} дублей строк (мутация запуска) — учтены уникальные`)
   }
   if (tagged.error) warnings.push(cfg.runRequest ? "поиск по тегу не удался" : `поиск по тегу не удался: ${tagged.error}`)
   if (!tagged.complete && !tagged.error && String(tag ?? "").trim()) {
@@ -354,12 +385,33 @@ export async function buildBrief({
 
   // ── команда для тест-кейсов ────────────────────────────────────────────────
   const uniqueIds = [...new Set(results.rows.map((r) => r.testCaseId).filter((x) => x !== null && x !== undefined))]
-  const { map: teamOfCase, skipped: teamLookupSkipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry)
+  // 🔴 Приоритет non-pass: упавшие тест-кейсы получают команду в первую очередь,
+  // без лимита — по ним строится @-список, терять их нельзя при любом N.
+  const priorityIds = [...new Set(
+    results.rows
+      .filter((r) => NON_PASS.has(String(r?.status ?? "").toLowerCase()))
+      .map((r) => r.testCaseId)
+      .filter((x) => x !== null && x !== undefined),
+  )]
+  const { map: teamOfCase, skipped: teamLookupSkipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry, priorityIds)
   if (teamLookupSkipped > 0) {
     warnings.push(
       `команда определена для ${uniqueIds.length - teamLookupSkipped} из ${uniqueIds.length} тест-кейсов `
-        + `(лимит панели ${TEAM_LOOKUP_LIMIT}) — сводка частичная; полный проход делает скилл`,
+        + `(лимит панели ${TEAM_LOOKUP_LIMIT}; упавшие размечены всегда) — сводка прошедших частичная; полный проход делает скилл`,
     )
+  }
+
+  // Гейтинг fallback по имени: если в строках больше одной команды — не приписываем
+  // «бесхозные» тесты команде из названия (риск B4/L5).
+  if (launchTeam) {
+    const distinctTeams = new Set([...teamOfCase.values()].filter(Boolean))
+    if (distinctTeams.size > 1) {
+      warnings.push(
+        `название запуска указывает на ${launchTeam}, но в результатах ${distinctTeams.size} команд — `
+          + "fallback по имени отключён: тесты без Team не приписаны команде (см. «упали вне фильтра»)",
+      )
+      launchTeam = null
+    }
   }
 
   // ── фильтрация по правилам скилла (ядро) ───────────────────────────────────
@@ -469,6 +521,65 @@ export async function buildBrief({
   const rerunNumbers = mismatch ? [] : [...res.rerunNumbers, ...res.newFailed.map((t) => t.number)]
   const rerunTags = buildTags(rerunNumbers)
 
+  // ── целостность снимка и @-списка ──────────────────────────────────────────
+  // Два независимых гейта, оба видны в снимке и в предупреждениях:
+  //   1) арифметика скана сходится (verifyScanCounts) — иначе цифрам нельзя верить;
+  //   2) @-список совпадает с набором номеров ПО МНОЖЕСТВУ, а не по количеству
+  //      (verifyTags): только так видно потерянный/подменённый номер.
+  // Реальный кейс 1374034: 107 упавших номеров против 107 токенов, где один номер
+  // был заменён путём к .feature — по количеству сходилось, тест терялся.
+  const scanCheck = verifyScanCounts({
+    rowsScanned: results.rows.length,
+    totalElements: results.total,
+    // 🔴 rowCounts здесь — ГЛОБАЛЬНЫЙ счёт строк (до фильтра). Раньше был
+    // отфильтрованный res.rowCounts, и на любом фильтре команды/тега Σ статусов
+    // не сходилась с числом прочитанных строк → ложное «арифметика не сходится».
+    rowCounts: res.allRowCounts,
+    unknownStatusRows: res.unknownStatusRows,
+    numberCounts: res.numberCounts,
+    numbersTotal: res.total,
+    otherAggregate: res.otherAggregate,
+  })
+  // Сверка с серверным агрегатом имеет смысл только когда фильтр покрыл запуск
+  // целиком: при фильтре по команде/тегу наши числа — подмножество.
+  const statCheck = verifyAgainstStatistic({
+    statistic,
+    rowCounts: res.rowCounts,
+    unknownStatusRows: res.unknownStatusRows,
+    covered: results.rows.length > 0 && res.included === results.rows.length,
+  })
+  if (!statCheck.ok) {
+    warnings.push(
+      `наш скан расходится со статистикой TestOps по строкам: ${statCheck.problems.join("; ")}`,
+    )
+  }
+  // 🔴 I3: ни один упавший не исчез. Σ упавших строк == вкл фильтром + вне фильтра + без номера.
+  const exhaustCheck = verifyExhaustive({
+    allRowCounts: res.allRowCounts,
+    nonPassIncludedRows: res.nonPassIncludedRows,
+    nonPassExcludedRows: res.nonPassExcludedRows,
+    noNumberNonPassRows: res.noNumberNonPassRows,
+  })
+  if (!exhaustCheck.ok) {
+    warnings.push(
+      `учёт упавших не сходится — часть падений могла выпасть из разбора: ${exhaustCheck.problems.join("; ")}`,
+    )
+  }
+  const tagsCheck = mismatch
+    ? { ok: true, blocked: true, count: 0, unique: 0, expected: 0, missing: [], extra: [], problems: [] }
+    : verifyTags(rerunTags, rerunNumbers)
+
+  if (!scanCheck.ok) {
+    warnings.push(
+      `арифметика скана не сходится — цифрам и @-списку верить нельзя: ${scanCheck.problems.join("; ")}`,
+    )
+  }
+  if (!tagsCheck.ok) {
+    warnings.push(
+      `@-список не согласован с упавшими номерами (реран блокировать): ${tagsCheck.problems.join("; ")}`,
+    )
+  }
+
   return {
     source: "testops-analyzer",
     fetchedAt: new Date().toISOString(),
@@ -541,10 +652,18 @@ export async function buildBrief({
       totalsStable: results.totalsStable,
       teamRowsWithoutNumber: res.teamRowsWithoutNumber,
       unknownStatusRows: res.unknownStatusRows,
+      // Упавшие, не прошедшие фильтр команды/тега — видимы, не для рерана.
+      nonPassedExcluded: res.nonPassedExcluded.length,
+      excludedByReason: countByReason(res.nonPassedExcluded),
+      // Упавшие без распознанного номера — требуют ручного разбора.
+      noNumberNonPass: res.noNumberNonPass.length,
       // Кандидаты в эталон: тесты команды, которых в эталоне ещё нет.
       newTests: res.newTests.length,
       newFailed: res.newFailed.length,
     },
+    // 🔴 Полные корзины полноты (панель показывает их отдельными секциями).
+    nonPassedExcluded: res.nonPassedExcluded,
+    noNumberNonPass: res.noNumberNonPass,
     newFailed: res.newFailed,
     perTeam: [...res.perTeam.entries()]
       .map(([team_, count]) => ({ team: team_, nonPassed: count }))
@@ -552,9 +671,43 @@ export async function buildBrief({
     nonPassed,
     // Готовый @-список для Jenkins (параметр tags): упавшие + упавшие вне эталона.
     rerunTags,
+    // Целостность снимка: сходимость счёта + сверка @-списка по множествам.
+    // Панель показывает это ДО кнопки «запустить»; при canDispatch=false реран
+    // не запускается (dispatch сам проверит список ещё раз).
+    integrity: {
+      // scan — внутренняя арифметика снимка; statistic — сверка с серверным
+      // агрегатом строк (независимый источник, только при полном покрытии запуска).
+      scan: { ok: scanCheck.ok, problems: scanCheck.problems },
+      // I1: прочитанные строки совпадают со статистикой сервера (всегда).
+      scanTotals: { ok: scanTotalsMatch },
+      statistic: { ok: statCheck.ok, checked: statCheck.checked, problems: statCheck.problems },
+      // I3: учёт упавших сходится (ни один не исчез).
+      accounting: { ok: exhaustCheck.ok, totalNonPass: exhaustCheck.totalNonPass, accounted: exhaustCheck.accounted, problems: exhaustCheck.problems },
+      tags: {
+        ok: tagsCheck.ok,
+        blocked: Boolean(tagsCheck.blocked),
+        tokens: tagsCheck.count,
+        unique: tagsCheck.unique,
+        expected: tagsCheck.expected,
+        missing: tagsCheck.missing,
+        extra: tagsCheck.extra,
+        problems: tagsCheck.problems,
+      },
+      canDispatch: Boolean(scanCheck.ok && scanTotalsMatch && statCheck.ok && exhaustCheck.ok && tagsCheck.ok && !mismatch),
+    },
     runKind: kind,
     warnings,
   }
+}
+
+// Счётчик «причина -> сколько», для снимка и панели.
+function countByReason(rows) {
+  const out = {}
+  for (const r of rows ?? []) {
+    const k = r?.reason || "filtered"
+    out[k] = (out[k] ?? 0) + 1
+  }
+  return out
 }
 
 // Сортировка: естественная по номеру, строки без номера — в конце.
@@ -572,7 +725,6 @@ function compareForSort(a, b) {
 // затем по однозначному номеру эталона, затем по названию запуска). Раньше
 // тег-совпадение добавляло тест в списки ВСЕХ 13 команд — это давало 13 запусков
 // одного и того же теста.
-/** @param {{ link?: string, mode?: string, tag?: string }} [options] */
 export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
   const cfg = testopsConfig()
   const launchId = parseLaunchId(link)
@@ -588,15 +740,27 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
 
   const registry = loadTeamJobs()
   const uniqueIds = [...new Set(results.rows.map((r) => r.testCaseId).filter((x) => x !== null && x !== undefined))]
-  const { map: teamOfCase, skipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry)
+  // Приоритет non-pass и здесь: упавшие тест-кейсы размечены всегда (без лимита).
+  const priorityIds = [...new Set(
+    results.rows
+      .filter((r) => NON_PASS.has(String(r?.status ?? "").toLowerCase()))
+      .map((r) => r.testCaseId)
+      .filter((x) => x !== null && x !== undefined),
+  )]
+  const { map: teamOfCase, skipped } = await resolveTeamByCase(cfg, projectId, uniqueIds, registry, priorityIds)
   const { map: teamByEtalonNumber } = buildTeamByEtalonNumber(modeUp)
-  const launchTeam = teamFromLaunchName(launch?.name, registry)
+  let launchTeam = teamFromLaunchName(launch?.name, registry)
 
   if (!results.complete) {
     warnings.push(`прочитано ${results.rows.length} из ${results.total} строк — пагинация не сошлась, раздача может быть неполной`)
   }
   if (skipped > 0) {
-    warnings.push(`команда определена не для всех тест-кейсов (лимит ${TEAM_LOOKUP_LIMIT}) — раздача частичная`)
+    warnings.push(`команда определена не для всех тест-кейсов (лимит ${TEAM_LOOKUP_LIMIT}; упавшие размечены всегда) — раздача частичная`)
+  }
+  // Гейтинг fallback по имени: в смешанном запуске не приписываем «бесхозные» тесты.
+  if (launchTeam) {
+    const distinctTeams = new Set([...teamOfCase.values()].filter(Boolean))
+    if (distinctTeams.size > 1) launchTeam = null
   }
 
   const teams = []
@@ -633,6 +797,13 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
     // Заблокированная команда ничего не отправляет: её список целиком построен
     // на «тестах вне эталона», то есть на неверном эталоне.
     const sendable = blocked ? [] : numbers
+    const teamTags = buildTags(sendable)
+    // Сверка по множествам (не по длине). Пустой список у заблокированной команды —
+    // легальное состояние, поэтому проверяем только непустой.
+    const tagsCheck = sendable.length ? verifyTags(teamTags, sendable) : { ok: true, problems: [] }
+    if (!tagsCheck.ok) {
+      warnings.push(`@-список команды ${opt.id} не согласован с номерами — запуск команды блокируется: ${tagsCheck.problems.join("; ")}`)
+    }
 
     teams.push({
       team: opt.id,
@@ -653,7 +824,11 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
       // count — то, что реально уйдёт в Jenkins (0 у заблокированных).
       count: sendable.length,
       suppressed: blocked ? numbers.length : 0,
-      tags: buildTags(sendable),
+      // Номера рядом со списком: dispatch сверяет tags с ними по множествам.
+      numbers: sendable,
+      tags: teamTags,
+      tagsOk: tagsCheck.ok,
+      tagsProblems: tagsCheck.problems,
     })
   }
 
@@ -712,7 +887,7 @@ export async function collectTeamReruns({ link, mode = "QG", tag = "" } = {}) {
     teams,
     withFailures: teams.filter((t) => t.count > 0).length,
     totalTests: teams.reduce((s, t) => s + t.count, 0),
-    partial: skipped > 0 || !results.complete,
+    partial: skipped > 0,
     warnings,
   }
 }

@@ -367,6 +367,95 @@ def render_expected_set(expected, diagnosis=None):
     return "\n".join(blocks) + "\n", problems
 
 
+def render_scan_all(summary):
+    """Сводная страница полного скана: все команды одной таблицей.
+
+    Только сводка (решение владельца): детали и @-списки живут в артефактах
+    `launches/{id}/{team}/` и в `dispatch.json`, страница отвечает на вопрос
+    «кто участвовал, сколько прогнано и где дыры».
+    """
+    rows = summary.get("teams") or []
+    total_etalon = sum(int(r.get("etalon_total") or 0) for r in rows)
+    total_covered = sum(int(r.get("covered") or 0) for r in rows)
+    total_missing = sum(int(r.get("missing") or 0) for r in rows if r.get("missing") is not None)
+    total_nonpass = sum(int(r.get("nonpass_numbers") or 0) for r in rows)
+    cov = round(total_covered / total_etalon * 100, 1) if total_etalon else 0.0
+
+    label = {
+        "active": "участвует",
+        "disabled": "выключена в реестре",
+        "no_etalon": "нет эталона",
+        "pin_mismatch": "пломба эталона",
+        "no_job": "нет джобы",
+        "not_in_run": "в прогоне не участвовала",
+    }
+
+    lines = [
+        f"# Сводка полного скана {summary.get('launch_name', '')}".rstrip(),
+        "",
+        f"Тип: **{summary.get('test_type', '')}**. Команд в реестре: **{len(rows)}**. "
+        f"Строк в запуске: **{summary.get('total')}** "
+        f"(прочитано {summary.get('rows_scanned')}, "
+        f"complete: {summary.get('complete')}, хвост: {summary.get('tail_mismatch')}).",
+        "",
+    ]
+
+    if total_missing:
+        lines += [
+            f"> ⚠️ **Прогон неполный:** прогнано {total_covered} из {total_etalon} тестов "
+            f"эталонов ({cov}%), не запускалось **{total_missing}**. "
+            f"У этих тестов НЕТ статуса — судить об их работоспособности нельзя.",
+            "",
+        ]
+
+    lines += [
+        "| Команда | Эталон | Прогнано | Не запускалось | Покрытие | Рез. | Non-PASS | Статус |",
+        "|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in rows:
+        miss = "—" if r.get("missing") is None else str(r.get("missing"))
+        cov_cell = f"{r.get('coverage_pct')}%" if r.get("covered") else "—"
+        lines.append(
+            f"| {r.get('team')} | {r.get('etalon_total') or '—'} | {r.get('covered') or 0} | "
+            f"{miss} | {cov_cell} | {r.get('results') or 0} | "
+            f"{r.get('nonpass_numbers') or 0} | {label.get(r.get('status'), r.get('status'))} |"
+        )
+    lines += [
+        "| **Итого** | **{0}** | **{1}** | **{2}** | **{3}%** | | **{4}** | |".format(
+            total_etalon, total_covered, total_missing, cov, total_nonpass),
+        "",
+    ]
+
+    low = [r for r in rows if r.get("status") == "active" and (r.get("coverage_pct") or 0) < 95.0]
+    if low:
+        lines += ["## ⚠️ Неполный охват (покрытие < 95%)", ""]
+        for r in low:
+            lines.append(f"- **{r.get('team')}**: прогнано {r.get('covered')} из "
+                         f"{r.get('etalon_total')} ({r.get('coverage_pct')}%), "
+                         f"не запускалось {r.get('missing')}")
+        lines.append("")
+
+    problems = [r for r in rows if r.get("status") in
+                ("no_etalon", "no_job", "disabled", "pin_mismatch")]
+    if problems:
+        lines += ["## ⚠️ Требуют внимания (перезапуск невозможен)", ""]
+        for r in problems:
+            lines.append(f"- **{r.get('team')}**: {label.get(r.get('status'), r.get('status'))}")
+        lines.append("")
+
+    empty = [r for r in rows if r.get("status") == "not_in_run"]
+    if empty:
+        lines += ["## В прогоне не участвовали", "",
+                  ", ".join(r.get("team") for r in empty), ""]
+
+    unknown = summary.get("unmatched_teams") or {}
+    if unknown:
+        lines += ["## Команды прогона без эталона/реестра", "",
+                  ", ".join(f"{k} ({v})" for k, v in sorted(unknown.items())), ""]
+
+    return "\n".join(lines) + "\n"
+
+
 SECTION_TITLES = {
     "product": "🔴 Дефекты продукта",
     "autotest": "🟡 Ошибки автотеста",
@@ -966,6 +1055,7 @@ def main():
                     help="Не подхватывать skip_diagnosis.json из папки expected_set.json")
     src.add_argument("--rerun-diff", help="Путь к rerun_diff.json (страница перезапуска)")
     src.add_argument("--dispatch", help="Путь к dispatch.json (страница «AI run» раздачи перезапусков)")
+    src.add_argument("--scan-all", help="Путь к scan_all_summary.json (сводная страница полного скана)")
     ap.add_argument("--classification", help="Путь к rerun_classification.json (только с --rerun-diff)")
     ap.add_argument("--launch-url", default="", help="Ссылка на запуск TestOps (для страницы --dispatch)")
     ap.add_argument("--out", help="Записать markdown в файл UTF-8 (по умолчанию stdout)")
@@ -975,7 +1065,7 @@ def main():
         print("ОШИБКА: --classification допустим только вместе с --rerun-diff", file=sys.stderr)
         return 1
 
-    sources = [args.expected_set, args.rerun_diff, args.dispatch, args.classification]
+    sources = [args.expected_set, args.rerun_diff, args.dispatch, args.scan_all, args.classification]
     for path in sources:
         if not path:
             continue
@@ -994,6 +1084,8 @@ def main():
             text, problems = render_expected_set(_load_json(args.expected_set), diagnosis)
         elif args.dispatch:
             text, problems = render_dispatch(_load_json(args.dispatch), args.launch_url)
+        elif args.scan_all:
+            text, problems = render_scan_all(_load_json(args.scan_all)), []
         else:
             classification = _load_json(args.classification) if args.classification else None
             text, problems = render_rerun(_load_json(args.rerun_diff), classification)

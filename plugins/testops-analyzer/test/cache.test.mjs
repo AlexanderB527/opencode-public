@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { withCache } from "../src/cache.mjs"
 
-test("display can fall back to stale while dispatch requires a successful refresh", async () => {
+test("показ может отдать устаревший снимок, отправка в Jenkins — только свежий", async () => {
   const key = "test-dispatch-refresh"
   const snapshot = { launch: 42 }
   await withCache(key, 120_000, async () => snapshot)

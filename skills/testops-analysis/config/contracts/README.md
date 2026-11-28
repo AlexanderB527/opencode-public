@@ -2,28 +2,26 @@
 
 Артефакты прогонов живут **вне репозитория**: `~/.qa-artifacts/`
 (переопределение: env `QA_ARTIFACTS_ROOT`, флаг `--root`).
-Публикуемая база знаний — в ветке `qa-analysis-data` (`AUTOTEST/sfa`, `results/`).
+История прогонов в git **не публикуется** (`publish_results.py` / `fetch_results.py` удалены).
 Схемы ниже — машиночитаемый контракт; проза в `references/` ссылается сюда, а не дублирует.
 
-Проверка: `py -X utf8 scripts/doctor.py` (валидирует найденные артефакты);
-документы результата проверяет `publish_results.py` перед записью.
+Проверка: `py -X utf8 scripts/doctor.py` (валидирует найденные артефакты).
 
 ## Кто пишет / кто читает
 
 | Артефакт | Путь | Пишет | Читает | Схема |
 |---|---|---|---|---|
-| `expected_set.json` | `launches/{id}/{team}/` | `scan_testops.py` | `verify_sets`, `render_markdown`, `diff_rerun`, `classify_rerun`, `dispatch_team_reruns`, `publish_results` | `expected_set.schema.json` |
-| `nonpass_results.jsonl` | `launches/{id}/{team}/` | `scan_testops.py` | `render_markdown`, `publish_results` | — (jsonl, поля как у строки скана) |
-| `scan_manifest.json` | `launches/{id}/{team}/` | `scan_testops.py` | агент (гейт полноты), `publish_results` | — |
+| `expected_set.json` | `launches/{id}/{team}/` | `scan_testops.py` | `verify_sets`, `render_markdown`, `diff_rerun`, `classify_rerun`, `dispatch_team_reruns` | `expected_set.schema.json` |
+| `nonpass_results.jsonl` | `launches/{id}/{team}/` | `scan_testops.py` | `render_markdown` | — (jsonl, поля как у строки скана) |
+| `scan_manifest.json` | `launches/{id}/{team}/` | `scan_testops.py` | агент (гейт полноты), `diagnose_skips`, `dispatch_team_reruns` | — |
 | `at_list.txt` | `launches/{id}/{team}/` | агент из `expected_set` | `verify_sets.py` | — (одно число на строку) |
+| `skip_diagnosis.json` | `launches/{id}/{team}/` | `diagnose_skips.py` | `render_markdown` (блок «Прогон НЕПОЛНЫЙ») | — |
 | `case_meta.json` | `launches/{id}/{team}/` | `run-analysis`, `dispatch`, `rerun-classifier` (каждый — свою секцию) | `rerun-classifier`, `run-analysis` | `case_meta.schema.json` |
 | `dispatch.json` | `launches/{id}/` | `dispatch_team_reruns.py` | `render_markdown --dispatch` | `dispatch.schema.json` |
-| `rerun_diff.json` | `reruns/{rerun_id}/` | `diff_rerun.py` | `classify_rerun`, `render_markdown`, `publish_results` | — |
-| `rerun_classification.json` | `reruns/{rerun_id}/` | `classify_rerun.py` | `render_markdown`, `classify_rerun --chat`, `publish_results` | — |
+| `scan_all_summary.json` | `launches/{id}/` | `scan_all_teams.py` | `render_markdown --scan-all` | — |
+| `rerun_diff.json` | `reruns/{rerun_id}/` | `diff_rerun.py` | `classify_rerun`, `render_markdown` | — |
+| `rerun_classification.json` | `reruns/{rerun_id}/` | `classify_rerun.py` | `render_markdown`, `classify_rerun --chat` | — |
 | `stability.jsonl` | корень артефактов | `scan_testops.py` | агент (метрика стабильности) | — |
-| `results/<TEAM>/launches/*.json` | ветка `qa-analysis-data` (+ кэш `~/.qa-artifacts/results/`) | `publish_results.py` | агент, `fetch_results.py` | `run_result.schema.json` |
-| `results/<TEAM>/index.json` | там же | `publish_results.py` | агент (первый вход в базу), `fetch_results.py` | `results_index.schema.json` |
-| `results/<TEAM>/causes.jsonl` | там же | `publish_results.py` | `publish_results` (накопление), агент | — (jsonl, поля как у `causes[]`) |
 
 ## Числа: не путать
 
@@ -44,5 +42,5 @@
 3. **`case_meta.json` — единственный файл состояния.** Второго не существует; секции `run`/`dispatch`/`rerun` дописываются, а не перезаписываются целиком.
 4. **Секреты не хранятся** в артефактах: токены — в env или `~/.qa-artifacts/config.json` (вне репозитория).
 5. **Схема — источник истины.** Если проза в `references/` расходится со схемой, права схема, а проза — баг.
-6. **База результатов — только через `publish_results.py`.** Файлы в ветке `qa-analysis-data` руками не правятся: скрипт идемпотентен и держит `causes.jsonl`/`index.json` согласованными.
+6. **История прогонов в git не пишется.** `publish_results.py` / `fetch_results.py` удалены: результат разбора остаётся в `~/.qa-artifacts`, долговременная витрина — страница Confluence (опционально).
 7. **Причины падений — только из фаз rerun/deep.** На первичном скане `tests[].causes` пуст: статус и сообщение — не причина. `suspected` не повышается до `confirmed` без evidence (git/дефект/ручная проверка).
