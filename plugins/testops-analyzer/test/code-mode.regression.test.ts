@@ -11,7 +11,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { buildBrief } from "../src/brief.mjs"
+import { buildBrief, collectLaunch, collectTeamReruns } from "../src/brief.mjs"
 import { adapters } from "../src/code-mode/adapters.ts"
 import { createRunner } from "../src/code-mode/registry.ts"
 
@@ -26,7 +26,7 @@ function response(path: string) {
   if (path.startsWith("/api/uaa")) return { access_token: "fixture-jwt" }
   if (path === "/api/launch/42") return launch
   if (path.startsWith("/api/v2/launch/42/")) return { content: rows, totalElements: rows.length, last: true, totalPages: 1 }
-  if (path.startsWith("/api/testcase/__search?")) return { content: [{ id: 10 }, { id: 11 }], last: true }
+  if (path.startsWith("/api/testcase/__search?")) return { content: [{ id: 10 }, { id: 11 }], totalElements: 2, last: true }
   if (path.includes("/cfv?")) return [{ customField: { name: "Team" }, name: "BIT" }]
   if (path === "/api/testresult/1") return { message: "fixture failure", trace: "fixture trace" }
   if (path === "/api/testresult/3") return {}
@@ -126,6 +126,81 @@ test("Python bridge matches the existing CLI artifact and leaves the artifact ro
     if (previous === undefined) delete process.env.QA_ARTIFACTS_ROOT
     else process.env.QA_ARTIFACTS_ROOT = previous
     await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("large collection has exact IDs, resolves all Teams and reuses the scan for dispatch planning", async () => {
+  const root = await mkdtemp(join(tmpdir(), "testops-large-"))
+  const oldRoot = process.env.QA_ARTIFACTS_ROOT
+  process.env.QA_ARTIFACTS_ROOT = root
+  const fixture = Array.from({ length: 2201 }, (_, index) => ({
+    id: index + 1,
+    name: `12.${String(index % 100).padStart(2, "0")} Test`,
+    status: index < 2 ? "failed" : "passed",
+    testCaseId: index + 1000,
+  }))
+  const original = https.request
+  let pages = 0
+  let lookups = 0
+  let mutate = false
+  let badTeam = false
+  const cfg = { url: "https://large.invalid", token: "fixture", requireStable: true, freshMetadata: true }
+  https.request = ((url: string, _options: object, callback: (response: object) => void) => {
+    const request = new EventEmitter()
+    return Object.assign(request, {
+      write() {},
+      end() {
+        queueMicrotask(() => {
+          const parsed = new URL(url)
+          let body: unknown
+          let statusCode = 200
+          if (parsed.pathname.includes("/flat")) {
+            pages++
+            const page = Number(parsed.searchParams.get("page"))
+            const content = fixture.slice(page * 100, (page + 1) * 100)
+            if (mutate && page === 1) content[0] = fixture[99]
+            body = { content, totalElements: fixture.length, totalPages: 23, last: page === 22 }
+          } else if (parsed.pathname.endsWith("/cfv")) {
+            lookups++
+            if (badTeam && parsed.pathname.includes("/1000/")) statusCode = 503
+            body = [{ customField: { name: "Team" }, name: "BIT" }]
+          } else if (parsed.pathname.includes("/uaa/")) body = { access_token: "large-fixture" }
+          else if (parsed.pathname.endsWith("/statistic")) body = [{ status: "failed", count: 2 }, { status: "passed", count: 2199 }]
+          else body = { name: "Fixture", closed: true, projectId: 8, lastModifiedDate: 1000 }
+          const response = Object.assign(new EventEmitter(), { setEncoding() {}, statusCode })
+          callback(response)
+          response.emit("data", JSON.stringify(body))
+          response.emit("end")
+        })
+      },
+    })
+  }) as typeof https.request
+  syncBuiltinESMExports()
+  try {
+    const params = { link: "42", mode: "QG" }
+    const snapshot = await collectLaunch(params, cfg)
+    assert.deepEqual(snapshot.results.rows.map(row => row.id), fixture.map(row => row.id))
+    assert.equal(snapshot.unchanged, true)
+    assert.equal(lookups, 2201)
+    const brief = await buildBrief(params, cfg, snapshot)
+    const plan = await collectTeamReruns(params, snapshot)
+    assert.equal(brief.filtered.complete, true)
+    assert.equal(plan.partial, false)
+    assert.deepEqual(plan.teams.find(team => team.team === "BIT")?.numbers, ["12.00", "12.01"])
+    assert.equal(pages, 23)
+
+    mutate = true
+    badTeam = true
+    const incomplete = await collectLaunch(params, cfg)
+    assert.equal(incomplete.results.complete, false)
+    assert.equal(incomplete.teams.skipped, 1)
+    assert.equal((await collectTeamReruns(params, incomplete)).partial, true)
+  } finally {
+    https.request = original
+    syncBuiltinESMExports()
+    if (oldRoot === undefined) delete process.env.QA_ARTIFACTS_ROOT
+    else process.env.QA_ARTIFACTS_ROOT = oldRoot
     await rm(root, { recursive: true, force: true })
   }
 })

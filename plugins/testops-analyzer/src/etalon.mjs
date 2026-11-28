@@ -29,13 +29,12 @@ function sha256(bytes) {
 }
 
 // Сверка с пломбой <etalon>.sha256. Нет пломбы — не ошибка (старый кэш), но факт виден.
-function checkPin(path) {
+function checkPin(path, actual) {
   const side = `${path}.sha256`
   if (!existsSync(side)) return { checked: false, ok: true, message: "пломбы нет" }
   try {
     const expected = readFileSync(side, "utf-8").trim().toLowerCase()
-    const actual = sha256(readFileSync(path))
-    if (expected && expected !== actual) {
+    if (expected !== actual) {
       return {
         checked: true,
         ok: false,
@@ -57,22 +56,20 @@ export function readEtalon(team, mode) {
   }
 
   let raw = null
-  for (const enc of ["utf-8", "cp1251"]) {
-    try {
-      raw = readFileSync(path, enc)
-      break
-    } catch {
-      /* пробуем следующую кодировку */
-    }
+  try {
+    raw = readFileSync(path)
+  } catch {
+    // Файл мог быть заменён или удалён после проверки существования.
   }
   if (raw === null) {
     return { exists: false, path, numbers: new Set(), count: 0, pin: { checked: false, ok: false, message: "эталон не читается" } }
   }
 
   const numbers = new Set()
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.toString("utf8").split(/\r?\n/)) {
     const m = TEST_NUMBER_RE.exec(line.trim())
     if (m) numbers.add(m[1])
   }
-  return { exists: true, path, numbers, count: numbers.size, pin: checkPin(path) }
+  const revision = sha256(raw)
+  return { exists: true, path, numbers, count: numbers.size, revision, pin: checkPin(path, revision) }
 }

@@ -189,8 +189,8 @@ function extraParams(conf) {
 }
 
 // План рерана без запуска: джоба, число тестов, готовый @-список.
-export function rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }) {
-  const conf = jobForTeam(teamCanon)
+export function rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }, registry) {
+  const conf = jobForTeam(teamCanon, registry)
   if (!conf) throw new Error(`команда «${teamCanon}» не найдена в team_jobs.json`)
   if (!conf.job) throw new Error(`у команды ${teamCanon} нет Jenkins-джобы в team_jobs.json`)
   if (!conf.enabled) throw new Error(`команда ${teamCanon} отключена в реестре (enabled: false)`)
@@ -224,11 +224,11 @@ export function rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }) 
 // Запуск джобы рерана. Пустой @-список — запрет скилла: дефолтный tags джобы
 // прогнал бы полный набор, поэтому не запускаем. Блокировка эталона — тоже стоп:
 // такой @-список собран по неверному эталону.
-export async function rerunTeam({ teamCanon, nonPassedNumbers, newFailedNumbers, etalonMismatch: mismatch = false, mismatchReason = null }) {
+export async function rerunTeam({ teamCanon, nonPassedNumbers, newFailedNumbers, etalonMismatch: mismatch = false, mismatchReason = null }, registry) {
   if (mismatch) {
     throw new Error(mismatchReason ?? `эталон ${teamCanon} не пересекается с запуском — реран не запускался (проверь режим QG/RM/HF)`)
   }
-  const plan = rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers })
+  const plan = rerunPreview({ teamCanon, nonPassedNumbers, newFailedNumbers }, registry)
   if (plan.count === 0) {
     throw new Error(`у команды ${teamCanon} пустой @-список — реран не запускался (иначе джоба прогонит полный набор)`)
   }
@@ -258,10 +258,10 @@ export async function rerunTeam({ teamCanon, nonPassedNumbers, newFailedNumbers,
 //  • count > 0  → запуск с tags (@-список упавших);
 //  • count = 0  → НЕ запускаем (dispatch скилла: skipped_empty), статус no_failures.
 // Все запускаемые команды стартуют параллельно, затем параллельно ждём ссылки.
-export async function rerunAllTeams(teams) {
+export async function rerunAllTeams(teams, registry) {
   const cfg = jenkinsConfig()
   return Promise.all((teams ?? []).map(async (t) => {
-    const conf = jobForTeam(t.team)
+    const conf = jobForTeam(t.team, registry)
     if (!conf || !conf.job) {
       return { team: t.team, count: t.count, tags: t.tags ?? "", status: "no_job", error: "нет Jenkins-джобы в team_jobs.json" }
     }
