@@ -22,7 +22,7 @@ scan_testops.py — детерминированный скан запуска T
 Использование:
   python scan_testops.py --launch-id 12345 --teams "T9,TX" --etalon "%USERPROFILE%/.qa-artifacts/etalons/TX-T9/etalon_QG.txt"
   python scan_testops.py --launch-id 12345 --teams "T9,TX" --etalon "<путь>" --tail-check
-  python scan_testops.py --launch-id 12345 --teams "T9,TX" --etalon "<путь>" --tester-tag "tester-tag"
+  python scan_testops.py --launch-id 12345 --teams "T9,TX" --etalon "<путь>" --tester-tag "abodrykh"
 
 Фильтр по тегу (--tester-tag) включается по OR-логике с командой:
   include = (Team∈teams И номер∈etalon) ИЛИ (есть тег тестировщика).
@@ -195,40 +195,6 @@ def extract_team_stub(result: dict) -> str:
     return team
 
 
-def build_etalon_team_index(etalon_files: list[tuple[str, Path]]) -> dict[str, list[str]]:
-    """Индекс «номер теста -> команды-владельцы» по эталонам всех команд (файл нужного типа).
-
-    Нужен как fallback, когда у тест-кейса в TestOps поле Team пустое (или кейс удалён,
-    а его id переиспользован). Без fallback такой упавший тест молча выпадал из фильтра
-    и не попадал в @-список перезапуска.
-
-    Реальный кейс: launch 1378507, тест 10.02.13 — Team у кейса 162100 отсутствует,
-    номер есть в etalon_QG.txt команды TX-T9. Плагин (core.mjs) такой номер возвращал
-    в команду, а скан терял: 97 вместо 98 упавших, в Jenkins ушло 100 вместо 101.
-
-    Значения — канонизированные команды из имени папки эталона: каталог «TX-T9» —
-    это общий эталон двух команд, поэтому он даёт ['TX', 'T9'], а не 'TX-T9'
-    (normalize_team('TX-T9') вернул бы несуществующую команду TX-T9).
-
-    Номер, встречающийся в эталонах разных команд, остаётся со списком всех владельцев:
-    в фильтр он попадёт, только если одна из этих команд запрошена (--teams).
-    """
-    owners: dict[str, set[str]] = {}
-    for label, path in etalon_files or []:
-        try:
-            numbers, _ = read_etalon(path)
-        except Exception:  # noqa: BLE001 — битый/отсутствующий эталон не должен ронять скан
-            continue
-        # 'TX-T9' -> {'TX', 'T9'}; 'TAMUL' -> {'TAMUL'}
-        canon = {normalize_team(part) for part in str(label).split("-") if part.strip()}
-        canon.discard("")
-        if not canon:
-            continue
-        for number in numbers:
-            owners.setdefault(number, set()).update(canon)
-    return {number: sorted(teams) for number, teams in owners.items()}
-
-
 def extract_test_number_stub(result: dict) -> str:
     """Номер теста из name (формат '16.01.05.01 ПРОДКАТ ...')."""
     m = TEST_NUMBER_RE.search(str(result.get("name") or ""))
@@ -375,8 +341,7 @@ def read_etalon(path: Path) -> tuple[set[str], int]:
 
 def scan_launch(launch_id: int, teams: list[str], etalon: set[str], cfg: dict, token: str,
                 tail_check: bool = False, etalon_path: str = "",
-                per_team: bool = False, tester_tag: str = "",
-                etalon_team_index: dict[str, list[str]] | None = None) -> dict:
+                per_team: bool = False, tester_tag: str = "") -> dict:
     base = cfg["testops_base_url"].rstrip("/")
     size = int(cfg.get("page_size", 100))
     if size > 100:
@@ -389,18 +354,7 @@ def scan_launch(launch_id: int, teams: list[str], etalon: set[str], cfg: dict, t
 
     # Тег тестировщика: AQL-поиск -> set(testCaseId). Пусто при отсутствии тега (старое поведение).
     tagged_ids = load_tagged_testcase_ids(cfg, token, tester_tag)
-    teams_norm = set()
-    for t in teams:
-        canon = normalize_team(t)
-        teams_norm.add(canon)
-        # «TX-T9» — общий эталон двух команд: принимаем и как одну строку,
-        # и как набор входящих в неё команд (иначе fallback по эталону не сработает).
-        if "-" in canon:
-            teams_norm.update(part for part in canon.split("-") if part)
-    # Fallback-владелец по номеру: нужен, когда у кейса в TestOps поле Team пустое.
-    etalon_owner = dict(etalon_team_index or {})
-    team_by_etalon_rows = 0  # сколько строк получили команду по эталону, а не по полю Team
-    team_by_etalon_ambiguous: set[str] = set()  # номера, у которых несколько владельцев
+    teams_norm = {normalize_team(t) for t in teams}
 
     total = 0  # берётся из totalElements первого ответа пагинации (в GET launch поля нет)
     page = 0
@@ -435,16 +389,6 @@ def scan_launch(launch_id: int, teams: list[str], etalon: set[str], cfg: dict, t
             team_raw = extract_team_stub(r)
             number = extract_test_number_stub(r)
             team_norm = normalize_team(team_raw)
-            # 🔴 Fallback: поле Team пустое (или кейс удалён / id переиспользован) —
-            # команду берём у единственного владельца номера в эталонах.
-            # Без этого упавший тест молча выпадал из фильтра и не попадал в @-список.
-            if not team_norm and number:
-                owners = etalon_owner.get(number) or []
-                if owners:
-                    team_norm = owners[0]
-                    team_by_etalon_rows += 1
-                    if len(owners) > 1:
-                        team_by_etalon_ambiguous.add(number)
             team_ok = team_norm in teams_norm
             number_ok = number in etalon
             # Своя команда, но номер не распознан — такие строки не сопоставить с эталоном.
@@ -586,11 +530,6 @@ def scan_launch(launch_id: int, teams: list[str], etalon: set[str], cfg: dict, t
     manifest["etalon_missing_count"] = len(missing_numbers)
     manifest["etalon_missing_numbers"] = missing_numbers
     manifest["team_rows_without_number"] = team_rows_without_number
-    # Сколько строк получили команду по эталону (поле Team в TestOps было пустым).
-    # Ненулевое значение — сигнал, что у этих кейсов надо восстановить поле Team.
-    manifest["team_rows_by_etalon"] = team_by_etalon_rows
-    if team_by_etalon_ambiguous:
-        manifest["team_by_etalon_ambiguous"] = sorted(team_by_etalon_ambiguous)
     expected_set["launch_team_numbers_count"] = len(launch_team_norm)
     expected_set["etalon_total"] = len(etalon_norm)
     expected_set["etalon_covered"] = len(covered)
@@ -931,39 +870,6 @@ def save_artifacts(launch_id: int, manifest: dict, rows: list[dict], artifacts_r
     return jsonl_path, manifest_path, expected_path
 
 
-def build_scan_etalon_index(args, teams: list[str]) -> dict[str, list[str]]:
-    """Собрать fallback-индекс «номер -> команда» из эталонов всех команд.
-
-    Тип прогона определяется по имени поданного эталона (etalon_QG/RM/HF.txt):
-    индекс строится из одноимённых файлов остальных команд, поэтому номер,
-    которого нет в эталоне своей команды, чужой команде не припишется.
-
-    Индекс — только подсказка владельца: фильтр по-прежнему применяется к номерам
-    эталона (number_ok), меняется лишь источник команды для строк с пустым Team.
-    """
-    from _paths import ETALONS_DIR  # noqa: PLC0415 — локальный импорт: путь резолвится позже
-
-    root = Path(args.etalons_dir).expanduser() if args.etalons_dir else Path(ETALONS_DIR)
-    if not root.is_dir():
-        return {}
-
-    # Тип берём из имени эталона, как его передали в --etalon (etalon_QG.txt -> QG).
-    mode = ""
-    if args.etalon:
-        stem = Path(args.etalon).stem  # etalon_QG
-        if "_" in stem:
-            mode = stem.rsplit("_", 1)[1].upper()
-    if not mode:
-        return {}
-
-    files: list[tuple[str, Path]] = []
-    for team_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        candidate = team_dir / f"etalon_{mode}.txt"
-        if candidate.is_file():
-            files.append((team_dir.name, candidate))
-    return build_etalon_team_index(files)
-
-
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -978,9 +884,6 @@ def main() -> int:
     ap.add_argument("--launch-id", type=int, required=True)
     ap.add_argument("--teams", default="", help="Команды через запятую, напр. 'T9,TX' (не нужен в режимах среза)")
     ap.add_argument("--etalon", default="", help="Путь к etalon.txt (не нужен в режимах среза)")
-    ap.add_argument("--etalons-dir", default="",
-                    help="Каталог эталонов команд. По умолчанию <root>/etalons — из него строится "
-                         "fallback «номер -> команда» для строк с пустым полем Team")
     ap.add_argument("--root", default=None, help="Корень .qa-artifacts (по умолчанию рядом со скриптом)")
     ap.add_argument("--tail-check", action="store_true", help="Дополнительная сверка хвоста (гейт п.3.8)")
     ap.add_argument("--summary", action="store_true",
@@ -992,7 +895,7 @@ def main() -> int:
     ap.add_argument("--per-team", action="store_true",
                     help="Добавить teams_stats (per-team PASS/FAIL/BROKEN/SKIP + uniq_nonpass) в expected_set.json")
     ap.add_argument("--tester-tag", default="",
-                    help="Тег тестировщика (один), напр. 'tester-tag'. OR-логика с командами: тест "
+                    help="Тег тестировщика (один), напр. 'abodrykh'. OR-логика с командами: тест "
                          "включается если (Team∈teams И номер∈etalon) ИЛИ (есть этот тег). "
                          "Без флага — старое поведение")
     args = ap.parse_args()
@@ -1052,8 +955,7 @@ def main() -> int:
     try:
         res = scan_launch(args.launch_id, teams, etalon, cfg, token,
                           tail_check=args.tail_check, etalon_path=args.etalon,
-                          per_team=args.per_team, tester_tag=args.tester_tag,
-                          etalon_team_index=build_scan_etalon_index(args, teams))
+                          per_team=args.per_team, tester_tag=args.tester_tag)
     except Exception as e:  # noqa: BLE001
         print(f"ОШИБКА скана: {e}")
         return 1
@@ -1138,11 +1040,6 @@ def main() -> int:
 
     print(f"  etalon_overlap: {m['etalon_overlap']} номеров запуска из эталона "
           f"({m['etalon_coverage_pct']}% запуска объяснено эталоном)")
-    # Строки, которым команду дал эталон, а не поле Team в TestOps: у этих кейсов
-    # поле Team пустое (или кейс удалён). Раньше такие строки выпадали из фильтра молча.
-    if m.get("team_rows_by_etalon"):
-        print(f"  ВНИМАНИЕ: {m['team_rows_by_etalon']} строк получили команду по эталону "
-              f"(поле Team в TestOps пустое) — эти кейсы надо поправить в TestOps")
     # 🔴 Гейт полноты охвата: прогон может быть корректно отсканирован, но содержать
     # лишь часть тестов команды. Без этого сигнала «нет падений у 130 тестов»
     # читается как «всё хорошо», хотя тесты просто не запускались.

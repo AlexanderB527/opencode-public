@@ -4,7 +4,8 @@
 doctor.py — предполётная проверка окружения Testops_killer (Правка 5).
 
 Проверяет наличие токенов и печатает пути артефактов. Не ходит в сеть.
-  - TestOps: env TESTOPS_TOKEN, иначе .qa-artifacts/config.json → testops_token.
+  - TestOps: env TESTOPS_TOKEN, иначе .qa-artifacts/config.json → testops_token
+    (полная проверка токенов и конфига — node src/doctor.mjs в плагине analyser).
   - Данные (эталоны и база результатов) читаются через git: нужны git в PATH
     и доступ к репозиторию AUTOTEST/sfa (креды git оператора).
   - Confluence: публикация идёт через MCP atlassian (токен в opencode.json);
@@ -273,12 +274,13 @@ def main() -> int:
     testops_ok = bool(testops_env or testops_cfg)
     testops_src = f"env {token_env}" if testops_env else ("config.json" if testops_cfg else "—")
 
-    # --- git: единственный транспорт для эталонов (результаты в ветку не пишутся) ---
+    # --- git: единственный транспорт для данных (эталоны и база результатов) ---
     git_version = git_data.git_available()
     bb_project = cfg.get("etalons_project") or "AUTOTEST"
     bb_repo_name = cfg.get("etalons_repo") or "sfa"
     bb_base = (cfg.get("bitbucket_base_url") or "https://example.invalid").rstrip("/")
     bb_branch = cfg.get("etalons_branch") or "qa-analysis-data"
+    results_branch = cfg.get("results_branch") or "qa-analysis-data"
     bb_repo = f"{bb_project}/{bb_repo_name}"
 
     def browse_url(branch, path):
@@ -293,8 +295,8 @@ def main() -> int:
     print(f"  artifacts root: {root}")
     print(f"  эталоны (кэш):  {ETALONS_DIR}")
     print(f"  эталоны (ветка): {browse_url(bb_branch, 'etalons')}")
-    print(f"  результаты (локально): {RESULTS_DIR}")
-    print(f"  результаты в ветку: НЕ публикуются")
+    print(f"  результаты (кэш): {RESULTS_DIR}")
+    print(f"  результаты (ветка): {browse_url(results_branch, 'results')}")
     print(f"  config dir:     {CONFIG_DIR}")
 
     # --- поставка: правила и эталоны ---
@@ -305,7 +307,10 @@ def main() -> int:
     autotesters_ok = autotesters_path.exists()
 
     print()
+    # Токен TestOps проверяет окружение целиком (opencode.json, MCP, переменные): node src/doctor.mjs.
+    # Здесь только напоминание, чтобы не было второго источника истины по секретам.
     print(f"[{mark(testops_ok)}] TestOps token  (источник: {testops_src}, имя env: {token_env})")
+    print("       полная проверка токенов и окружения Code Mode: node src/doctor.mjs (плагин analyser)")
     if not testops_ok:
         print(f"       → задать: setx {token_env} \"<токен>\"  (macOS/Linux: export {token_env}=...) "
               f"и открыть новый терминал")
@@ -337,13 +342,14 @@ def main() -> int:
     print(f"[{'OK' if autotesters_ok else '—'}] autotesters.json ({autotesters_path}) "
           f"— реестр персональных Jenkins-джоб (шаблон: config/autotesters.example.json)")
 
-    # --- результаты разбора (только локально) ---
+    # --- база результатов (кэш) ---
     results_teams = sorted(p.name for p in RESULTS_DIR.iterdir() if p.is_dir()) \
         if RESULTS_DIR.exists() else []
     results_launches = len(list(RESULTS_DIR.glob("*/launches/*.json"))) if RESULTS_DIR.exists() else 0
-    print(f"[{'OK' if results_teams else '—'}] результаты разбора (локально): {len(results_teams)} команд, "
-          f"{results_launches} прогонов" + (f" ({', '.join(results_teams[:6])})" if results_teams else "")
-          + " · в git-ветку не публикуются")
+    print(f"[{'OK' if results_teams else '—'}] база результатов (кэш): {len(results_teams)} команд, "
+          f"{results_launches} прогонов" + (f" ({', '.join(results_teams[:6])})" if results_teams else ""))
+    if not results_teams:
+        print(f"       → скачать: py -X utf8 {QA_HOME / 'scripts' / 'fetch_results.py'} --all")
 
     # --- гигиена поставляемого пакета ---
     hygiene = package_hygiene()

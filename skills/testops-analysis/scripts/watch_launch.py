@@ -14,15 +14,18 @@ failed/broken/skipped) должны совпасть N опросов подря
   1. поллинг до готовности;
   2. scan_testops.py (пагинация + двойной фильтр + гейт хвоста);
   3. (опц.) ожидание рерана и classify_rerun.py;
-  4. локальные артефакты в ~/.qa-artifacts (в ветку ничего не пишется).
+  4. publish_results.py — локально, и в ветку при --push.
 
 Использование:
-  # дождаться и просканировать
+  # дождаться и просканировать (без сети публикации)
   py -X utf8 watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG
 
-  # дождаться ещё и рерана и классифицировать
+  # дождаться, разобрать и опубликовать в базу
+  py -X utf8 watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG --push
+
+  # дождаться ещё и рерана, классифицировать, опубликовать с причинами
   py -X utf8 watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG \
-      --wait-rerun 1334823
+      --wait-rerun 1334823 --push
 
   # только проверка готовности (для отладки/ручной проверки)
   py -X utf8 watch_launch.py --launch-id 1327498 --poll-only
@@ -221,8 +224,9 @@ def main(argv=None):
                     help="только дождаться готовности, без скана и публикации")
     ap.add_argument("--skip-scan", action="store_true", help="не запускать скан (уже сделан)")
     ap.add_argument("--wait-rerun", type=int, default=None,
-                    help="ID рерана: дождаться его и классифицировать")
+                    help="ID рерана: дождаться его, классифицировать и опубликовать с причинами")
     ap.add_argument("--rerun-timeout", type=int, default=7200, help="лимит ожидания рерана, сек")
+    ap.add_argument("--push", action="store_true", help="опубликовать результат в ветку базы")
     ap.add_argument("--json", action="store_true", help="машинный вывод итога")
     args = ap.parse_args(argv)
 
@@ -289,12 +293,25 @@ def main(argv=None):
                       f"публикую только цифры", file=sys.stderr)
                 rerun_id = None
 
+        publish_args = ["--team", (args.teams.split(",")[0] or "").strip(),
+                        "--type", test_type, "--launch-id", str(args.launch_id)]
+        if rerun_id:
+            publish_args += ["--rerun-id", str(rerun_id)]
+        if args.push:
+            publish_args.append("--push")
+        if args.root:
+            publish_args += ["--root", str(root)]
+        rc = run_script("publish_results.py", publish_args)
+        if rc != 0:
+            print(f"ОШИБКА: публикация вернула {rc}", file=sys.stderr)
+            return 1
+
         if args.json:
             import json
             print(json.dumps({"launch_id": args.launch_id, "name": name, "counters": counters,
-                              "rerun_id": rerun_id},
+                              "rerun_id": rerun_id, "pushed": bool(args.push)},
                              ensure_ascii=False, indent=2))
-        print("\nГОТОВО: прогон разобран (локально)")
+        print("\nГОТОВО: прогон разобран" + (" и опубликован" if args.push else " (локально)"))
         return 0
     except WatchError as e:
         print(f"ОШИБКА: {e}", file=sys.stderr)

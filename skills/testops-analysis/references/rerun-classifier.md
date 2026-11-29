@@ -1,5 +1,7 @@
 # Режим: классификация перезапуска
 
+> **Роль документа — пайплайн публикации.** `classify_rerun.py` этого скилла вызывают `wait_team_reruns.py` и `watch_launch.py` для публикации в базу. Вердикт **в чат** дает скилл `testops-rerun-triage` (его `classify_rerun.py --launch-id`). Два классификатора — разные правила (`classify_rules.json` и `triage_rules.json`), поэтому вердикты могут расходиться.
+
 > Часть скилла `testops-analysis`. Общие правила — `../SKILL.md`.
 
 ## 🔴 Пути: где лежат скрипты, эталоны и артефакты
@@ -73,7 +75,7 @@
   | MCP `atlassian` | MCP (токен `CONFLUENCE_PERSONAL_TOKEN` в `opencode.json`) | публикация разбора в Confluence (скриптам токен публикации не нужен) |
   | `expected_set.json` | `launches/{launch_id}/{team}/` (от режима разбора запуска) | источник истины «кто упал» |
   | `case_meta.json` | `launches/{launch_id}/{team}/case_meta.json` — **тот же файл, что пишет режим разбора запуска** | секция `run` (page1_id, artifacts_path) + **дописываемая** секция `rerun` (rerun_launch_id, page2_id) |
-  | репозиторий `AUTOTEST/sfa` | example.invalid | git-верификация спорных (Слой 2) |
+  | репозиторий `AUTOTEST/sfa` | git.moscow | git-верификация спорных (Слой 2) |
 
   **Скрипты → входы/выходы (все в `<QA_HOME>/scripts/`):**
   | Скрипт | Вход | Выход |

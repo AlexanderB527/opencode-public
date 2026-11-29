@@ -13,12 +13,13 @@
   4. проверяем пересечение с @-списком команды (номера из expected_set.json).
 
 Дальше: параллельный (в одном цикле опроса) wait по всем запускам, затем для каждой
-команды `classify_rerun.py` (причины). Результаты остаются локально в `~/.qa-artifacts`.
+команды `classify_rerun.py` (причины) и `publish_results.py` (локально; в ветку — по --push).
 
 Использование:
   py -X utf8 wait_team_reruns.py --launch-id 1327498                      # резолв + ожидание + разбор
   py -X utf8 wait_team_reruns.py --launch-id 1327498 --resolve-only       # только build -> launch
   py -X utf8 wait_team_reruns.py --launch-id 1327498 --map 111=1355850,112=1355860  # вручную
+  py -X utf8 wait_team_reruns.py --launch-id 1327498 --push               # + публикация в базу
 
 Коды возврата: 0 — все команды разобраны; 1 — частично (см. rerun_wait.json);
 2 — нет доступа к TestOps; 6 — таймаут ожидания.
@@ -252,13 +253,14 @@ def main(argv=None):
         pass
 
     ap = argparse.ArgumentParser(
-        description="Дождаться командных реранов и разобрать каждый (classify)")
+        description="Дождаться командных реранов и разобрать каждый (classify + publish)")
     ap.add_argument("--launch-id", type=int, required=True, help="id первичного прогона")
     ap.add_argument("--dispatch", default=None,
                     help="путь к dispatch.json (по умолчанию launches/{id}/dispatch.json)")
     ap.add_argument("--map", default="",
                     help="ручная карта team=launch_id через запятую (обходит авто-резолв)")
     ap.add_argument("--root", default=None, help="корень артефактов")
+    ap.add_argument("--type", default="QG", choices=["HF", "QG", "RM", "hf", "qg", "rm"])
     ap.add_argument("--interval", type=int, default=90)
     ap.add_argument("--timeout", type=int, default=10800, help="лимит ожидания всех, сек")
     ap.add_argument("--stable", type=int, default=READY_STABLE)
@@ -268,10 +270,12 @@ def main(argv=None):
                     help="запас назад от dispatch_at при поиске запусков, мин")
     ap.add_argument("--resolve-only", action="store_true", help="только найти launch id")
     ap.add_argument("--skip-classify", action="store_true", help="не классифицировать (только ожидание)")
+    ap.add_argument("--push", action="store_true", help="опубликовать результат в базу")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve() if args.root else ARTIFACTS_ROOT
+    test_type = args.type.upper()
 
     try:
         cfg = scan_testops.load_config(root)
@@ -341,6 +345,16 @@ def main(argv=None):
                     *(["--root", str(root)] if args.root else []),
                 ])
                 analysed = rc == 0
+                if analysed:
+                    pub_args = ["--team", team, "--type", test_type,
+                                "--launch-id", str(args.launch_id),
+                                "--rerun-id", str(launch_id)]
+                    if args.push:
+                        pub_args.append("--push")
+                    if args.root:
+                        pub_args += ["--root", str(root)]
+                    pub_rc = run_script("publish_results.py", pub_args)
+                    analysed = pub_rc == 0
                 results.append({"team": team, "launch_id": launch_id, "status": "done",
                                 "counters": info.get("counters"), "analysed": analysed})
         else:

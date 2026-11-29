@@ -45,8 +45,8 @@ TEAM_JOBS_PATH = CONFIG_DIR / "team_jobs.json"
 # В репозитории скилла НЕ версионируются: fetch_etalons.py скачивает их в кэш оператора.
 ETALONS_DIR = ARTIFACTS_ROOT / "etalons"
 
-# Результаты разбора прогонов — только локально (~/.qa-artifacts/results/).
-# Публикация в git-ветку удалена: история прогонов в ветку не пишется.
+# Результаты разбора прогонов — локальный стейджинг/кэш. Публикуются в ветку
+# qa-analysis-data (AUTOTEST/sfa, results/<TEAM>/) через publish_results.py.
 RESULTS_DIR = ARTIFACTS_ROOT / "results"
 
 

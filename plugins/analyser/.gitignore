@@ -1,0 +1,9 @@
+# Локальное состояние панели (последние настройки, частые теги) — не версионируется.
+data/
+
+# Зависимости для пересборки GUI (node_modules — junction на plugins/assistant/node_modules).
+node_modules/
+package-lock.json
+
+# Резервные копии от install.mjs.
+*.backup-*/

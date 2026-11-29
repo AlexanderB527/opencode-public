@@ -3,6 +3,9 @@
 Самодостаточный модуль: скилл не импортирует скрипты других скиллов.
 Конфиг: env TESTOPS_TOKEN / TESTOPS_BASE_URL, либо ~/.qa-artifacts/config.json.
 """
+# КОПИЯ. Файл обязан быть побайтно одинаковым в трёх скиллах:
+#   testops-analysis, testops-rerun-triage, testops-deep-triage
+# Меняешь здесь — правь все копии; расхождение ловит test_copies_in_sync.py.
 
 import json
 import os
@@ -125,3 +128,13 @@ def scan_flat(launch_id: int, page_size: int = 100) -> tuple:
 def get_result(result_id) -> dict:
     """Детали результата: message, trace, testCaseId, flaky, jobRun, tags."""
     return get_json(f"/api/testresult/{result_id}")
+
+
+def get_testcase(test_case_id) -> dict:
+    """Определение тест-кейса: описание, предусловие, теги."""
+    return get_json(f"/api/testcase/{test_case_id}")
+
+
+def get_testcase_steps(test_case_id) -> dict:
+    """Дерево шагов тест-кейса: scenarioSteps + sharedSteps (проверено на живом API)."""
+    return get_json(f"/api/testcase/{test_case_id}/step")

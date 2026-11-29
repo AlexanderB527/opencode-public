@@ -1,3 +1,6 @@
+# КОПИЯ. Файл обязан быть побайтно одинаковым в двух скиллах:
+#   testops-analysis, testops-rerun-triage
+# Меняешь здесь — правь все копии; расхождение ловит test_copies_in_sync.py.
 import sys, datetime
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.path.insert(0, '.')

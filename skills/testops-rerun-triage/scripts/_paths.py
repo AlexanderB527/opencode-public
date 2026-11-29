@@ -8,6 +8,9 @@ QA_HOME — корень скилла (там лежат scripts/ и config/). �
 (переопределение: env QA_ARTIFACTS_ROOT или флаг --root).
 Скилл самодостаточен: не читает и не пишет артефакты других скиллов.
 """
+# КОПИЯ. Файл обязан быть побайтно одинаковым в двух скиллах:
+#   testops-rerun-triage, testops-deep-triage
+# Меняешь здесь — правь все копии. У testops-analysis свой _paths.py (другие пути).
 
 import os
 from pathlib import Path

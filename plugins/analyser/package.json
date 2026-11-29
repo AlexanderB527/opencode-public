@@ -1,0 +1,24 @@
+{
+  "name": "opencode-plugin-analyser",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Analyzer: разбор автотестов TestOps — панель с вкладками Анализ/Триаж и tool для модели",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./gui-experimental": "./gui-experimental.cjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "gui-experimental.cjs",
+    "install.mjs",
+    "check-all.mjs",
+    "README.md"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "2.3.2"
+  }
+}

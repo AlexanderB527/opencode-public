@@ -301,8 +301,21 @@ def _jenkins_env_from(data):
         block = (node or {}).get("jenkins") or {}
         env = block.get("environment") if isinstance(block, dict) else None
         if isinstance(env, dict) and env:
-            return env
+            return {key: _resolve_ref(value) for key, value in env.items()}
     return {}
+
+
+_ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+def _resolve_ref(value):
+    """'{env:NAME}' -> значение переменной окружения (нет переменной -> пусто); прочее — как есть."""
+    if not isinstance(value, str):
+        return value
+    match = _ENV_REF.match(value)
+    if not match:
+        return value
+    return os.environ.get(match.group(1), "")
 
 
 def _load_opencode_env(path):

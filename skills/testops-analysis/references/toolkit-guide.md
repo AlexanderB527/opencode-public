@@ -117,7 +117,7 @@ Git-доступ проверяется один раз: `git ls-remote https://
 > После `setx` **закрой и открой терминал заново** — иначе переменная не видна процессу.
 
 Альтернатива: `config.json` в корне артефактов (ключи `testops_token`, `testops_base_url`,
-`etalons_project`/`etalons_repo`/`etalons_branch`/`etalons_path`).
+`etalons_project`/`etalons_repo`/`etalons_branch`/`etalons_path`, `results_branch`).
 Нужен редко — когда стенд отличается от дефолта.
 
 ### 2. MCP: `testops` (глубокий разбор) и `atlassian` (публикация)
@@ -183,8 +183,8 @@ python3 ~/.config/opencode/skills/testops-analysis/scripts/doctor.py
   artifacts root: C:\Users\<USER>\.qa-artifacts
   эталоны (кэш):  C:\Users\<USER>\.qa-artifacts\etalons
   эталоны (источник): AUTOTEST/sfa @ qa-analysis-data (etalons/)
-  результаты (локально): C:\Users\<USER>\.qa-artifacts\results
-  результаты в ветку: НЕ публикуются
+  результаты (кэш): C:\Users\<USER>\.qa-artifacts\results
+  результаты (источник): AUTOTEST/sfa @ qa-analysis-data (results/)
 
 [OK] TestOps token  (источник: env TESTOPS_TOKEN, имя env: TESTOPS_TOKEN)
 [OK] git: git version 2.45.1.windows.1
@@ -192,7 +192,7 @@ python3 ~/.config/opencode/skills/testops-analysis/scripts/doctor.py
 [OK] classify_rules.json: ...\config\classify_rules.json
 [OK] эталоны в кэше: 13 команд, 36 файлов (BIT, ECOM, TACO, TAMUL, ...)
 [OK] autotesters.json (C:\Users\<USER>\.qa-artifacts\autotesters.json) — реестр персональных Jenkins-джоб (шаблон: config/autotesters.example.json)
-[OK] результаты разбора (локально): 3 команд, 12 прогонов (TREX, TT, TX-T9) · в git-ветку не публикуются
+[OK] база результатов (кэш): 3 команд, 12 прогонов (TREX, TT, TX-T9)
 
 СТАТУС: OK — можно работать
 ```
@@ -361,49 +361,45 @@ py -X utf8 <QA_HOME>\scripts\update_etalon.py --etalon "$env:USERPROFILE\.qa-art
 
 ---
 
-## Результаты разбора (только локально)
+## База результатов разбора
 
-> **История прогонов в git не пишется.** База результатов в ветке `qa-analysis-data`
-> (`results/<TEAM>/`) больше не используется: `publish_results.py` и `fetch_results.py`
-> удалены из скилла. Результаты разбора живут в `~/.qa-artifacts/`, в репозиторий не уходят.
+Разборы накапливаются в ветке `qa-analysis-data` (`AUTOTEST/sfa`, `results/<TEAM>/`):
+https://example.invalid/projects/AUTOTEST/repos/sfa/browse?at=refs%2Fheads%2Fqa-analysis-data&path=results
 
-Что остаётся на диске после разбора:
+Это **знание, а не артефакты**: агент читает его в начале следующего разбора, чтобы
+не искать причину заново.
 
 ```
-~/.qa-artifacts/
-├── launches/<launch_id>/<team>/    expected_set.json, nonpass_results.jsonl,
-│                                  scan_manifest.json, at_list.txt, case_meta.json,
-│                                  skip_diagnosis.json
-└── reruns/<rerun_id>/              rerun_diff.json, rerun_classification.json
+results/<TEAM>/
+├── index.json      КОМПАКТ: последние 10 прогонов + топ причин (главный вход для агента)
+├── causes.jsonl    агрегат причин: частота, типичный фикс, владелец, когда видели
+└── launches/<launch_id>_<HF|QG|RM>.json
+                    сырьё: статистика + НЕ-PASS тесты + причины
 ```
 
-Эти артефакты — единственный источник состояния между режимами (правило 5). Долговременная
-витрина для людей — страница Confluence, публикуется опционально по просьбе.
-
-### Полный скан по всем командам
+**Чтение (перед разбором):**
 
 ```powershell
-# только скан: сводка по 13 командам, без запуска сборок
-py -X utf8 <QA_HOME>\scripts\scan_all_teams.py --launch-id 1344527 --type QG --no-dispatch
-
-# скан + раздача перезапусков по каждой команде
-py -X utf8 <QA_HOME>\scripts\scan_all_teams.py --launch-id 1344527 --type QG
-
-# сводная страница
-py -X utf8 <QA_HOME>\scripts\render_markdown.py --scan-all "~/.qa-artifacts/launches/1344527/scan_all_summary.json"
+py -X utf8 <QA_HOME>\scripts\fetch_results.py --team TX-T9          # индекс + причины
+py -X utf8 <QA_HOME>\scripts\fetch_results.py --team TX-T9 --last 3  # + 3 последних прогона
+py -X utf8 <QA_HOME>\scripts\fetch_results.py --all                  # все команды
+py -X utf8 <QA_HOME>\scripts\fetch_results.py --check                # офлайн, что в кэше
 ```
 
-Один проход по запуску вместо N проходов (по одному на команду); артефакты
-раскладываются в `launches/{id}/{team}/`, сводка — `launches/{id}/scan_all_summary.json`.
-Подробно — `full-scan.md`.
+**Запись (после рерана или глубокого разбора, по подтверждению):**
+
+```powershell
+py -X utf8 <QA_HOME>\scripts\publish_results.py --team TX-T9 --type QG --launch-id 1187354           # план + локально
+py -X utf8 <QA_HOME>\scripts\publish_results.py --team TX-T9 --type QG --launch-id 1187354 --push    # в ветку
+```
 
 ### Полный цикл: большой прогон → рераны по командам → разбор
 
 ```
 1. scan_testops.py            → non-PASS по командам (expected_set, at_list)
-2. diagnose_skips.py          → почему часть эталона не участвовала
-3. dispatch_team_reruns.py    → @-списки в джобы DEBUG/<TEAM> (build_url в dispatch.json)
-4. wait_team_reruns.py        → build -> launch, ожидание всех, classify_rerun
+2. dispatch_team_reruns.py    → @-списки в джобы DEBUG/<TEAM> (build_url в dispatch.json)
+3. wait_team_reruns.py        → build -> launch, ожидание всех, classify_rerun, publish
+4. publish_results.py         → (внутри шага 3) база знаний
 ```
 
 Связи «Jenkins build → TestOps launch» в API нет, её восстанавливает `wait_team_reruns.py`:
@@ -417,15 +413,15 @@ py -X utf8 <QA_HOME>\scripts\render_markdown.py --scan-all "~/.qa-artifacts/laun
 на живом DEBUG-запуске: total=3 не менялся 5 с, а прогон продолжался).
 
 ```powershell
-# дождаться всех реранов и разобрать
-py -X utf8 <QA_HOME>\scripts\wait_team_reruns.py --launch-id 1327498
+# дождаться всех реранов и разобрать (публикация — по --push)
+py -X utf8 <QA_HOME>\scripts\wait_team_reruns.py --launch-id 1327498 --type QG
 # только карта build -> launch
 py -X utf8 <QA_HOME>\scripts\wait_team_reruns.py --launch-id 1327498 --resolve-only
 ```
 
 Статусы в `launches/{id}/rerun_wait.json`: `done` / `missing` (запуск так и не появился) /
 `timeout` / `error` (3 подряд ошибки опроса). Частичный результат — норма: разобранные
-команды попадают в локальные артефакты, неразобранные перечисляются в итоге.
+команды публикуются, неразобранные перечисляются в итоге.
 
 ### Слияние запусков
 
@@ -456,9 +452,12 @@ py -X utf8 <QA_HOME>\scripts\merge_launches.py --from 1334823 --to 1363174 --yes
 # ждать завершения, затем скан + локальная сборка результата
 py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG
 
-# дождаться и рерана: классификация с причинами
+# то же с публикацией в базу
+py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG --push
+
+# дождаться и рерана: классификация + публикация с причинами
 py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --teams "T9,TX" --type QG \
-    --wait-rerun 1334823
+    --wait-rerun 1334823 --push
 
 # только готовность (диагностика)
 py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
@@ -472,17 +471,31 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 > DEBUG-запуске: счётчики стояли 5 с, а джоба шла). Там используй `wait_team_reruns.py`:
 > готовность по `closed == true`.
 
+**Контракт документа** — `config/contracts/run_result.schema.json`, индекса —
+`config/contracts/results_index.schema.json`. Проверка автоматическая: публикация
+не пройдёт с невалидным документом.
+
 🔴 **Причины — только из фаз rerun/deep.** На первичном скане `causes` пуст: статус
 и сообщение — не причина. У причины есть `status` (`suspected` / `confirmed` / `refuted`)
 и `evidence[]`; `suspected` не повышается до `confirmed` без подтверждения (git-локус,
-дефект, ручная проверка). Причины хранятся локально в `reruns/<rerun_id>/rerun_classification.json`
-и не накапливаются в git — при повторном разборе причину подтверждай заново.
+дефект, ручная проверка). База — источник гипотез: при разборе причину подтверждай заново.
+
+**Прирост базы.** `causes.jsonl` — одна строка на пару **`(номер теста, кластер)`**, поэтому у
+одного теста в истории может быть несколько строк, если в разных прогонах он падает
+по-разному. `seen_count` увеличивается только при новом `launch_id`, `launches[]` хранит
+до 10 последних id — поэтому повторная публикация того же прогона не раздувает счётчики.
+`index.json` — производная (10 прогонов, топ-15 причин), пересобирается целиком.
+Файлы `launches/*.json` **хранятся все** (решение владельца): ~десятки КБ на прогон,
+~1.5 МБ в неделю на 13 команд; если понадобится ротация, снимки удаляются отдельно —
+агрегат причин это не затрагивает.
 
 **Технические детали:**
-- Эталоны читаются из ветки `qa-analysis-data` через git (partial + sparse clone,
-  ~0.5 МБ на ветку, без токена).
-- Запись в ветку — только эталон (`update_etalon.py` в кэше + PR). История прогонов
-  в git не пишется: `publish_results.py` / `fetch_results.py` удалены из скилла.
+- Чтение — git (partial + sparse clone, ~0.5 МБ на ветку, без токена).
+- Запись — **git push** (в этом репозитории REST-правка файлов запрещена hook'ом
+  «Branch ... can only be modified through pull requests»; проверено). Используются
+  git-креды оператора; для CI — git-креды джобы или `--repo-url`.
+- Публикация идемпотентна: повторный запуск того же прогона даёт `no-changes`.
+- Если ветки нет — она создаётся автоматически как orphan (без дерева автотестов).
 
 ---
 
@@ -520,17 +533,18 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 | Скрипт | Назначение | Ключевые аргументы |
 |---|---|---|
 | `scan_testops.py` | Скан запуска, двойной фильтр, гейт хвоста | `--launch-id`, `--teams`, `--etalon`, `--tail-check`, `--tester-tag` |
-| `scan_all_teams.py` | Полный скан: один проход по всем командам реестра + раздача перезапусков | `--launch-id`, `--type`, `--no-dispatch`, `--no-tail-check`, `--registry` |
 | `diagnose_skips.py` | Почему тесты эталона не участвовали: своя сборка (Jenkins) + свой репозиторий | `--launch-id`, `--team`, `--no-jenkins`, `--no-repo`, `--repo-branch` |
 | `verify_sets.py` | Сверка @-списка с эталоном | `--at-list`, `--etalon` или `--expected-set` |
 | `diff_rerun.py` | Скан рерана + дифф с первичным | `--launch-id`, `--expected-launch-id`, `--team` |
 | `classify_rerun.py` | Классификация, кластеры, confidence | `--rerun-id`, `--scan`, `--expected-launch-id`, `--verdicts`, `--chat`, `--rules` |
 | `classifier.py` | Классификатор ошибок + `natural_key`/`with_at` (модуль) | `load_rules(path)`, `classify_error(message)` |
-| `render_markdown.py` | Детерминированный markdown страниц (числа считает Python) | `--expected-set`, `--rerun-diff`, `--dispatch`, `--scan-all`, `--out`, `--no-diagnosis` |
+| `render_markdown.py` | Детерминированный markdown страниц (числа считает Python) | `--expected-set`, `--rerun-diff`, `--classification`, `--out` |
 | `export_team_etalons.py` | Выгрузка эталона команды | `--launch-id`, `--type`, `--root`, `--out` |
 | `fetch_etalons.py` | Скачивание эталонов из ветки `qa-analysis-data` в кэш | `--team`, `--type`, `--refresh`, `--check`, `--list`, `--dest` |
-| `watch_launch.py` | Ожидание прогона + скан + (опц.) реран + классификация | `--launch-id`, `--teams`, `--type`, `--interval`, `--timeout`, `--wait-rerun`, `--poll-only` |
-| `wait_team_reruns.py` | build → rerun launch, ожидание ВСЕХ команд и классификация | `--launch-id`, `--dispatch`, `--map`, `--interval`, `--timeout`, `--start-timeout`, `--resolve-only` |
+| `publish_results.py` | Публикация разбора в базу `qa-analysis-data` (git push) | `--team`, `--type`, `--launch-id`, `--rerun-id`, `--push`, `--dry-run` |
+| `fetch_results.py` | Чтение базы результатов в локальный кэш | `--team`, `--all`, `--last`, `--check`, `--list` |
+| `watch_launch.py` | Ожидание прогона + скан + (опц.) реран + публикация | `--launch-id`, `--teams`, `--type`, `--interval`, `--timeout`, `--wait-rerun`, `--push`, `--poll-only` |
+| `wait_team_reruns.py` | build → rerun launch, ожидание ВСЕХ команд, классификация и публикация | `--launch-id`, `--dispatch`, `--map`, `--interval`, `--timeout`, `--start-timeout`, `--resolve-only`, `--push` |
 | `git_data.py` | Доступ к веткам данных через git: чтение (partial+sparse) и push (модуль) | — |
 | `update_etalon.py` | Дописывание новых тестов в эталон | `--etalon`, `--input`, `--add` |
 | `merge_launches.py` | Слияние запусков через `POST /api/launch/merge` (`{"from":..,"to":..}`): источник вливается в целевой и исчезает; по умолчанию только план, выполнение — с `--yes` | `--from`, `--to`, `--yes`, `--dry-run`, `--root` |
@@ -550,8 +564,8 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 
 1. **Проверить, чем именно сигнал является** (таблица ниже). Если сомнение — `doctor.py` показывает
    состояние сразу по всем пунктам.
-2. **Самолечимое — делать без вопросов:** пустой кэш эталонов, отсутствие `~/.qa-artifacts`,
-   устаревший кэш клона. Это `fetch_etalons.py`, повторный скан.
+2. **Самолечимое — делать без вопросов:** пустой кэш эталонов/базы, отсутствие `~/.qa-artifacts`,
+   устаревший кэш клона. Это `fetch_etalons.py`, `fetch_results.py`, повторный скан.
 3. **Требует установки/настройки — предложить команду и спросить разрешение.** Ставить пакеты,
    менять `opencode.json`, прописывать переменные окружения без согласия пользователя запрещено.
 4. После установки — **повторить проверку** (`doctor.py`) и продолжить с того же шага.
@@ -567,9 +581,9 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 | `нет токена TestOps` / HTTP 401 от TestOps | `TESTOPS_TOKEN` | `setx TESTOPS_TOKEN "<токен>"` + **новый** терминал; macOS/Linux: `export` в профиле |
 | `нет доступа к репозиторию` / `could not read Username` (код 2) | git-креды на `AUTOTEST/sfa` | сохранить креды в Credential Manager / SSH-ключ; проверить `git ls-remote https://example.invalid/scm/autotest/sfa.git` |
 | `ветки ... нет в репозитории` (код 4) | ветка данных | проверить `--branch`; создавать только осознанно — с `--create-branch` |
-| `кэш пуст` (эталоны) | данные | самолечение: `fetch_etalons.py --refresh` |
+| `кэш пуст` (эталоны/результаты) | данные | самолечение: `fetch_etalons.py --refresh`, `fetch_results.py --all` |
 | `non-fast-forward` при публикации | параллельная публикация | скрипт повторяет сам (до 3 раз); иначе — повторить команду |
-| MCP `atlassian` недоступен | Confluence | не блокер: отчёт в чат + локальные артефакты; включить MCP по `toolkit-guide` (§ Настройка) |
+| MCP `atlassian` недоступен | Confluence | не блокер: отчёт в чат + база; включить MCP по `toolkit-guide` (§ Настройка) |
 | MCP `testops` недоступен | определения/шаги тест-кейсов | включить в `opencode.json` (`"enabled": true`) — иначе глубокий разбор неполный |
 | Jenkins 401 / нет кредов | Jenkins | `--jenkins-url/--user/--token` или `~/.qa-artifacts/autotesters.json`; разбор при этом возможен |
 | `VPN` / таймауты до TestOps, Confluence, git | сеть | подключить VPN; до этого — только работа с уже скачанными артефактами |
@@ -586,13 +600,16 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 | `эталоны в кэше: 0 команд` | кэш пуст (новый оператор / почистили) | `py -X utf8 <QA_HOME>\scripts\fetch_etalons.py` (нужен git-доступ) |
 | `authentication failed` / `403` при `fetch_etalons.py` | нет git-кредов до `AUTOTEST/sfa` | настрой Credential Manager/SSH или git-креды джобы |
 | `HTTP 404` при `fetch_etalons.py` | команды нет в ветке `qa-analysis-data` | `--list` покажет доступные; новую команду — PR в `etalons/<TEAM>/` |
-| `git push` не удался (эталон) | нет прав/кредов на `AUTOTEST/sfa` | проверь git-креды (credential helper/SSH) и права на запись |
+| `git push` не удался при `publish_results.py --push` | нет прав/кредов на `AUTOTEST/sfa` | проверь git-креды (credential helper/SSH) и права на запись |
 | `кто-то опубликовал в эту ветку раньше (non-fast-forward)` | два оператора публиковали одну команду одновременно | скрипт повторяет сам (до 3 раз); если не помогло — просто повтори команду |
 | `ветки ... нет в репозитории` при `--push` | опечатка в имени ветки (защита от создания мусорной ветки) | проверь `--branch`; если ветку правда надо создать — добавь `--create-branch` |
 | `git: ... (нужен 2.25+ ...)` в `doctor.py` | старый git — partial/sparse clone не поддерживается | обнови git |
+| `publish_results.py`: «скан неполный» | `scan_manifest.complete=false` | пересканируй; публиковать неполные цифры нельзя (`--allow-incomplete` — только осознанно) |
+| `publish_results.py`: «документ не проходит контракт» | изменился формат артефактов | правь схему `config/contracts/run_result.schema.json` или скрипт, не обходи валидацию |
+| база результатов пуста (`fetch_results` → 404) | команда ещё не публиковала разборы | это норма: первая публикация создаст `results/<TEAM>/` |
 | Скилл не виден в opencode | скиллы читаются при старте | перезапусти opencode |
 | `SSL: CERTIFICATE_VERIFY_FAILED` | корпоративный сертификат / нет VPN | проверь VPN до `example.invalid` |
-| `Insufficient permissions` при пуше эталона | нет прав на репозиторий | запроси write-доступ в `SFA-AGENTS-IT` |
+| `Insufficient permissions` при пуше | нет прав на репозиторий | запроси write-доступ в `SFA-AGENTS-IT` |
 | Публикация ушла не туда | неверный `page1_id` | скилл обязан спросить — ответь явно |
 
 ---
@@ -604,7 +621,7 @@ py -X utf8 <QA_HOME>\scripts\watch_launch.py --launch-id 1327498 --poll-only
 - opencode с настроенным провайдером модели
 - VPN до `example.invalid` и `example.invalid`
 - Токен TestOps (`TESTOPS_TOKEN`); Confluence — через MCP `atlassian` (токен в `opencode.json`)
-- Право записи в `AUTOTEST/sfa` — только для правки эталонов (PR); история разборов в git не пишется
+- Право записи в `AUTOTEST/sfa` — для публикации разборов (`publish_results.py --push`)
 - Jenkins MCP — только для фазы перезапуска
 
 ## Другая машина: что нужно и что переносится
@@ -629,7 +646,13 @@ partial-клон `_git/`), `~/.qa-artifacts/launches/…` после перво�
 
 **Остаётся локальным (не синхронизируется):** `~/.qa-artifacts/autotesters.json` (персональная
 Jenkins-джоба), `config.json` (если есть локальные переопределения), история прогонов.
-Общее между операторами — только эталоны (`qa-analysis-data`).
+Общее между операторами — только ветки данных: эталоны (`qa-analysis-data`) и база
+результатов (`qa-analysis-data`).
 
-**Что требует прав записи:** только правка эталона (`update_etalon.py` в кэше + PR в
-`qa-analysis-data`). Сканы, разборы и классификация работают с правом чтения.
+**Одновременная публикация двух операторов** по одной команде: скрипт перечитывает
+`causes.jsonl`/`index.json` из ветки перед публикацией, а при отказе `non-fast-forward`
+повторяет попытку (до 3 раз), так что счётчики причин не теряются. Публикация по разным
+командам не конфликтует вообще — пути разные.
+
+**Что требует прав записи:** только `publish_results.py --push`. Чтение (`fetch_etalons`,
+`fetch_results`), сканы и разборы работают с правом чтения.

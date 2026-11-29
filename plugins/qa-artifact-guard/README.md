@@ -53,7 +53,7 @@ OpenCode-плагин: физический (fail-closed) запрет подм�
 Плагин лежит в этом репозитории и ставится штатной командой OpenCode из git:
 
 ```bash
-opencode plugin add "git+ssh://git@git.moscow.alfaintra.net/sfa-agents-it/agentic-flow-playbook.git#QA_SkillMate::path:plugins/qa-artifact-guard"
+opencode plugin add "git+ssh://git@example.invalid/sfa-agents-it/agentic-flow-playbook.git#QA_SkillMate::path:plugins/qa-artifact-guard"
 opencode service restart
 ```
 
@@ -73,7 +73,7 @@ opencode plugin list          # ожидается: sfa.qa-artifact-guard
 {
   "plugins": [
     {
-      "package": "git+ssh://git@git.moscow.alfaintra.net/sfa-agents-it/agentic-flow-playbook.git#QA_SkillMate::path:plugins/qa-artifact-guard",
+      "package": "git+ssh://git@example.invalid/sfa-agents-it/agentic-flow-playbook.git#QA_SkillMate::path:plugins/qa-artifact-guard",
       "options": {
         "enabled": true,
         "disabled": []

@@ -1,0 +1,16 @@
+{"id": "run-hf-lg", "prompt": "разбери упавшие в запуске 1327498, команды T9 и TX, тип QG", "expect": "activate", "mode": "run-analysis", "why": "явный разбор запуска с launch id, командами и типом"}
+{"id": "run-link", "prompt": "https://testops.moscow.alfaintra.net/launch/1327498 посмотри что упало по TREX, HF", "expect": "activate", "mode": "run-analysis", "why": "ссылка на launch + команда + тип"}
+{"id": "run-my-tests", "prompt": "разбери мои упавшие тесты за сегодня", "expect": "activate", "mode": "run-analysis", "why": "разбор по тегу тестировщика; скилл обязан спросить тег, не угадывать"}
+{"id": "dispatch", "prompt": "раздай упавших по командам и перезапусти", "expect": "activate", "mode": "dispatch", "why": "fan-out по командным джобам после скана"}
+{"id": "rerun", "prompt": "классифицируй реран 1240000 относительно 1327498", "expect": "activate", "mode": "rerun-classifier", "why": "два launch id, раскладка на система/автотест/дефект"}
+{"id": "rerun-separate", "prompt": "отдели ошибки системы от дефектов продукта в перезапуске", "expect": "activate", "mode": "rerun-classifier", "why": "триггерная фраза режима классификации"}
+{"id": "deep", "prompt": "почему упал @10.05.03.01 и что чинить", "expect": "activate", "mode": "deep-failure", "why": "номер теста + запрос решения"}
+{"id": "deep-list", "prompt": "глубоко разбери @02.01.07 @10.02.04 — нужна причина и куда смотреть", "expect": "activate", "mode": "deep-failure", "why": "список тестов без launch, разбор причины"}
+{"id": "not-new-cases", "prompt": "напиши новые тест-кейсы на кредитный продукт для AUTOTEST", "expect": "no-activate", "why": "создание тестов, не разбор падений"}
+{"id": "not-ui", "prompt": "сделай UI-сценарий для экрана заявки на карту", "expect": "no-activate", "why": "UI-сценарий, не TestOps"}
+{"id": "not-docs", "prompt": "обнови документацию по процессу согласования", "expect": "no-activate", "why": "документация, не автотесты"}
+{"id": "ambiguous-type", "prompt": "разбери запуск 1330000", "expect": "clarify", "why": "нет команды и типа — скилл обязан спросить, а не сканировать"}
+{"id": "ambiguous-team", "prompt": "посмотри падения в прогоне QG", "expect": "clarify", "why": "нет launch id и команды — спросить"}
+{"id": "rerun-no-primary", "prompt": "разбери реран 1240000", "expect": "clarify", "mode": "rerun-classifier", "why": "нет первичного launch — родитель и база неизвестны"}
+{"id": "techdebt-tx-t9", "prompt": "возьми техдолг автотестов TX и T9 и разложи по сложности и паттернам", "expect": "activate", "mode": "reference:techdebt-tx-t9", "why": "планирование техдолга — берётся готовый реестр ссылкой, без повторного анализа xlsx"}
+{"id": "techdebt-group", "prompt": "с чего начать техдолг — дай самые простые группы TX", "expect": "activate", "mode": "reference:techdebt-tx-t9", "why": "выбор порядка по уровню L1/L2 из реестра"}
